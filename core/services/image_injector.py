@@ -25,8 +25,8 @@ class ImageInjector:
         for image_type in ("old", "new", "card", "first"):
             url = img_info.get(image_type)
             if url:
-                return url, None
-        return None, "No image timestamp found"
+                return url
+        return None
 
     @staticmethod
     def detect_type(*texts: str) -> str | None:
@@ -287,7 +287,6 @@ class ImageInjector:
             if so:
                 claim_rows[so] = row_idx
 
-        review_rows = {}
         diskon_by_date = Counter()
         diskon_count = 0
         diskon_rows = {}
@@ -305,43 +304,31 @@ class ImageInjector:
 
             attach_date_cell = ws_attach.cell(attach_row, 8)
             claim_remark_cell = ws_claim.cell(claim_row, 17)
-            claim_review_cell = ws_claim.cell(claim_row, 18)
             attach_date_cell.value = ""
             claim_remark_cell.value = ""
-            claim_review_cell.value = ""
 
             if so not in url_map:
                 continue
             img_info = url_map.get(so, {})
 
-            review_reason = None
+            chosen_url = ImageInjector.choose_diskon_url(img_info)
+            chosen_datetime = ImageInjector.extract_url_timestamp(chosen_url)
+            if not chosen_datetime:
+                continue
+            chosen_date = chosen_datetime.date()
+            claim_datetime = ws_claim.cell(claim_row, 9).value
+            if isinstance(claim_datetime, datetime):
+                claim_date = claim_datetime.date()
+            else:
+                claim_date = DateEngine.parse_date(claim_datetime)
 
-            chosen_url, review_reason = ImageInjector.choose_diskon_url(img_info)
-            if chosen_url and not review_reason:
-                chosen_datetime = ImageInjector.extract_url_timestamp(chosen_url)
-                if not chosen_datetime:
-                    review_reason = "Selected image has no timestamp"
-                else:
-                    chosen_date = chosen_datetime.date()
-                    claim_datetime = ws_claim.cell(claim_row, 9).value
-                    if isinstance(claim_datetime, datetime):
-                        claim_date = claim_datetime.date()
-                    else:
-                        claim_date = DateEngine.parse_date(claim_datetime)
-
-                    if not claim_date:
-                        review_reason = "Missing CLAIM status date"
-                    elif chosen_date != claim_date:
-                        formatted_date = ImageInjector.format_diskon_date(chosen_date)
-                        attach_date_cell.value = formatted_date
-                        claim_remark_cell.value = f"TECO LEWAT SEBAB DISKON ({formatted_date})"
-                        diskon_by_date[formatted_date] += 1
-                        diskon_count += 1
-                        diskon_rows[so] = formatted_date
-
-            if review_reason:
-                review_rows[so] = review_reason
-                claim_review_cell.value = review_reason
+            if claim_date and chosen_date != claim_date:
+                formatted_date = ImageInjector.format_diskon_date(chosen_date)
+                attach_date_cell.value = formatted_date
+                claim_remark_cell.value = f"TECO LEWAT SEBAB DISKON ({formatted_date})"
+                diskon_by_date[formatted_date] += 1
+                diskon_count += 1
+                diskon_rows[so] = formatted_date
 
         return {
             "diskon_count": diskon_count,
@@ -352,5 +339,4 @@ class ImageInjector:
                 )
             ),
             "diskon_rows": diskon_rows,
-            "review_rows": review_rows,
         }

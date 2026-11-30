@@ -1,0 +1,137 @@
+"""Local run history and lifetime per-vendor SO deduplication."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import secrets
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from core.so_utils import clean_so
+
+
+DEFAULT_DB_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "TNB LKS Automation" / "history.sqlite3"
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=30)
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS runs (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            vendor_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            output_path TEXT NOT NULL,
+            processed_sos INTEGER NOT NULL,
+            billable_sos INTEGER NOT NULL,
+            repeated_sos INTEGER NOT NULL,
+            app_version TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS seen_sos (
+            vendor_id TEXT NOT NULL,
+            so_fingerprint TEXT NOT NULL,
+            first_run_id TEXT NOT NULL REFERENCES runs(id),
+            PRIMARY KEY (vendor_id, so_fingerprint)
+        );
+        """
+    )
+    return connection
+
+
+def record_run(
+    operation: str,
+    source_label: str,
+    output_path: str,
+    so_ids=(),
+    *,
+    vendor_id: str = "unassigned",
+    app_version: str = "",
+    run_id: str | None = None,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict:
+    """Record one completed run; repeated SOs do not add to usage."""
+    if operation not in {"lks", "merge", "payslip"}:
+        raise ValueError(f"Unsupported operation: {operation}")
+    if not vendor_id.strip():
+        raise ValueError("Vendor ID cannot be empty.")
+    run_id = run_id or str(uuid4())
+    unique_sos = list(dict.fromkeys(so for value in so_ids if (so := clean_so(value))))
+    if operation != "lks" and unique_sos:
+        raise ValueError("Only LKS generation can add billable SOs.")
+
+    with closing(_connect(Path(db_path))) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        prior = connection.execute(
+            "SELECT processed_sos, billable_sos, repeated_sos FROM runs WHERE id = ?", (run_id,)
+        ).fetchone()
+        if prior:
+            return {"run_id": run_id, "processed_sos": prior[0], "billable_sos": prior[1], "repeated_sos": prior[2]}
+
+        connection.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('fingerprint_key', ?)",
+            (secrets.token_hex(32),),
+        )
+        salt_row = connection.execute("SELECT value FROM settings WHERE key = 'fingerprint_key'").fetchone()
+        key = bytes.fromhex(salt_row[0])
+        fingerprints = [
+            hmac.new(key, f"{vendor_id}\0{so}".encode("utf-8"), hashlib.sha256).hexdigest()
+            for so in unique_sos
+        ]
+        existing = sum(
+            connection.execute(
+                "SELECT 1 FROM seen_sos WHERE vendor_id = ? AND so_fingerprint = ?",
+                (vendor_id, fingerprint),
+            ).fetchone() is not None
+            for fingerprint in fingerprints
+        )
+        billable = len(unique_sos) - existing
+        connection.execute(
+            """INSERT INTO runs
+               (id, created_at, vendor_id, operation, source_label, output_path,
+                processed_sos, billable_sos, repeated_sos, app_version)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                run_id, datetime.now(timezone.utc).isoformat(), vendor_id, operation,
+                source_label, output_path, len(unique_sos), billable, existing, app_version,
+            ),
+        )
+        connection.executemany(
+            "INSERT OR IGNORE INTO seen_sos (vendor_id, so_fingerprint, first_run_id) VALUES (?, ?, ?)",
+            ((vendor_id, fingerprint, run_id) for fingerprint in fingerprints),
+        )
+    return {"run_id": run_id, "processed_sos": len(unique_sos), "billable_sos": billable, "repeated_sos": existing}
+
+
+def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100) -> dict:
+    with closing(_connect(Path(db_path))) as connection:
+        rows = connection.execute(
+            """SELECT id, created_at, vendor_id, operation, source_label, output_path,
+                      processed_sos, billable_sos, repeated_sos, app_version
+               FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        totals = connection.execute(
+            "SELECT COUNT(*), COALESCE(SUM(billable_sos), 0) FROM runs"
+        ).fetchone()
+    return {
+        "total_runs": totals[0],
+        "unique_sos": totals[1],
+        "sync_status": "local_only",
+        "runs": [dict(zip((
+            "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
+            "processed_sos", "billable_sos", "repeated_sos", "app_version",
+        ), row)) for row in rows],
+    }

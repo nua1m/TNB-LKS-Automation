@@ -9,7 +9,9 @@ from datetime import date
 from pathlib import Path
 
 from config import DEFAULT_TEMPLATE_PATH
+from core.services.history_service import list_history, record_run
 from core.services.lks_merge_service import merge_lks
+from core.services.pdf_export_service import export_lks_pdfs
 from core.services.payslip_service import (
     DEFAULT_CALC_PATH,
     DEFAULT_LKS_SAMPLE_PATH,
@@ -69,6 +71,19 @@ class WebLksWorker(QObject):
         except Exception as exc:
             self.failed.emit(str(exc))
             return
+        if not result.get("aborted"):
+            try:
+                usage = record_run(
+                    "lks", self.data_path.name, result["output_path"],
+                    result.get("processed_so_ids", []), app_version=VERSION,
+                )
+                result["usage"] = usage
+                self.log_message.emit(
+                    f"New unique SOs: {usage['billable_sos']}; repeated SOs: {usage['repeated_sos']}"
+                )
+            except Exception as exc:
+                self.log_message.emit(f"History could not be saved: {exc}")
+                result["history_error"] = str(exc)
         self.finished.emit(result)
 
     def _confirm_append(self, existing_count: int, new_count: int) -> bool:
@@ -129,6 +144,13 @@ class WebPayslipWorker(QObject):
         except Exception as exc:
             self.failed.emit(str(exc))
             return
+        try:
+            record_run(
+                "payslip", ", ".join(path.name for path in self.lks_paths) or self.calc_path.name,
+                str(result.output_dir), app_version=VERSION,
+            )
+        except Exception as exc:
+            self.log_message.emit(f"History could not be saved: {exc}")
         self.finished.emit(result)
 
 
@@ -154,6 +176,36 @@ class WebMergeWorker(QObject):
             return
         finally:
             pythoncom.CoUninitialize()
+        try:
+            record_run(
+                "merge", f"{self.previous.name}, {self.new.name}",
+                str(self.output_dir), app_version=VERSION,
+            )
+        except Exception as exc:
+            self.progress.emit(f"History could not be saved: {exc}")
+        self.finished.emit(result)
+
+
+class WebPdfWorker(QObject):
+    finished = Signal(dict)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, source: Path):
+        super().__init__()
+        self.source = source
+
+    def run(self) -> None:
+        import pythoncom
+
+        pythoncom.CoInitialize()
+        try:
+            result = export_lks_pdfs(self.source, log=self.progress.emit)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+            return
+        finally:
+            pythoncom.CoUninitialize()
         self.finished.emit(result)
 
 
@@ -170,6 +222,8 @@ class Bridge(QObject):
         self.payslip_worker: WebPayslipWorker | None = None
         self.merge_thread: QThread | None = None
         self.merge_worker: WebMergeWorker | None = None
+        self.pdf_thread: QThread | None = None
+        self.pdf_worker: WebPdfWorker | None = None
         self.queuedEvent.connect(self._dispatch_event)
 
     def _emit(self, payload: dict) -> None:
@@ -224,8 +278,20 @@ class Bridge(QObject):
             }
         )
 
+    @Slot(result=str)
+    def getHistory(self) -> str:
+        try:
+            return json.dumps(list_history())
+        except Exception as exc:
+            return json.dumps({"error": str(exc), "runs": [], "total_runs": 0, "unique_sos": 0})
+
     @Slot(str, result=str)
     def pickFile(self, kind: str) -> str:
+        if kind == "pdfInput":
+            path, _ = QFileDialog.getOpenFileName(
+                self.window, "Select completed LKS workbook", str(Path.home()), "LKS workbooks (*.xlsm)"
+            )
+            return path
         if kind in ("mergePrevious", "mergeNew"):
             path, _ = QFileDialog.getOpenFileName(
                 self.window,
@@ -371,6 +437,8 @@ class Bridge(QObject):
                     "generatedInputPath": result.get("generated_input_path"),
                     "summary": result.get("summary", {}),
                     "trasByDate": result.get("tras_by_date", {}),
+                    "usage": result.get("usage"),
+                    "historyError": result.get("history_error"),
                 },
             }
         )
@@ -530,8 +598,10 @@ class Bridge(QObject):
             "module": "merge",
             "result": {
                 "paths": [str(path) for path in result["paths"]],
+                "backupPaths": [str(path) for path in result["backup_paths"]],
                 "uniqueSos": result["unique_sos"],
                 "duplicatesSkipped": result["duplicates_skipped"],
+                "trasCount": result["tras_count"],
             },
         })
 
@@ -540,6 +610,44 @@ class Bridge(QObject):
         self.merge_worker = None
         self.merge_thread = None
         self._emit({"type": "runFailed", "module": "merge", "message": message})
+
+    @Slot(str)
+    def startPdf(self, payload_json: str) -> None:
+        if self.pdf_thread is not None:
+            self._emit({"type": "runFailed", "module": "pdf", "message": "PDF conversion is already running."})
+            return
+        source = Path(json.loads(payload_json).get("inputPath", "")).expanduser()
+        if not source.is_file() or source.suffix.lower() != ".xlsm":
+            self._emit({"type": "runFailed", "module": "pdf", "message": "Select a completed LKS .xlsm workbook."})
+            return
+
+        self.pdf_thread = QThread(self.window)
+        self.pdf_worker = WebPdfWorker(source.resolve())
+        self.pdf_worker.moveToThread(self.pdf_thread)
+        self.pdf_thread.started.connect(self.pdf_worker.run)
+        self.pdf_worker.progress.connect(
+            lambda message: self._emit({"type": "log", "module": "pdf", "message": message})
+        )
+        self.pdf_worker.finished.connect(self._handle_pdf_finished)
+        self.pdf_worker.failed.connect(self._handle_pdf_failed)
+        self.pdf_worker.finished.connect(self.pdf_thread.quit)
+        self.pdf_worker.failed.connect(self.pdf_thread.quit)
+        self.pdf_thread.finished.connect(self.pdf_worker.deleteLater)
+        self.pdf_thread.finished.connect(self.pdf_thread.deleteLater)
+        self._emit({"type": "runStarted", "module": "pdf"})
+        self.pdf_thread.start()
+
+    @Slot(dict)
+    def _handle_pdf_finished(self, result: dict) -> None:
+        self.pdf_worker = None
+        self.pdf_thread = None
+        self._emit({"type": "runCompleted", "module": "pdf", "result": result})
+
+    @Slot(str)
+    def _handle_pdf_failed(self, message: str) -> None:
+        self.pdf_worker = None
+        self.pdf_thread = None
+        self._emit({"type": "runFailed", "module": "pdf", "message": message})
 
 
 class ModernShellWindow(QMainWindow):

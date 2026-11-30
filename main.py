@@ -161,6 +161,7 @@ def run_process(
             "aborted": False,
             "output_path": str(output_path),
             "new_rows": 0,
+            "processed_so_ids": [],
             "existing_rows": len(existing_sos),
             "missing_count": 0,
             "counts": {"old": 0, "card": 0, "new": 0},
@@ -210,9 +211,6 @@ def run_process(
     else:
         _emit(log_fn, f"{DIM}  - Diskon found        : {RESET}{GREEN}0{RESET}")
 
-    if diskon_report["review_rows"]:
-        _emit(log_fn, f"{DIM}  - Diskon review rows  : {RESET}{YELLOW}{len(diskon_report['review_rows'])}{RESET}")
-
     step("Reviewing rows that need attention", "Reviewing rows that need attention")
 
     missing, counts = QualityControl.analyze_missing(handler)
@@ -227,16 +225,6 @@ def run_process(
     else:
         _emit(log_fn, f"{GREEN}All SOs have complete images.{RESET}")
 
-    if diskon_report["review_rows"]:
-        _emit(log_fn, f"{YELLOW}Rows needing review because automatic diskon check was inconclusive:{RESET}")
-        max_show = 10
-        for index, (so, reason) in enumerate(diskon_report["review_rows"].items()):
-            if index < max_show:
-                _emit(log_fn, f"  - SO {so} -> {reason}")
-        if len(diskon_report["review_rows"]) > max_show:
-            _emit(log_fn, f"  ... and {len(diskon_report['review_rows']) - max_show} more.")
-
-    QualityControl.mark_review(handler, diskon_report["review_rows"])
     QualityControl.mark_diskon(handler, diskon_report["diskon_rows"])
     QualityControl.mark_defective(handler, missing)
     QualityControl.format_all(handler)
@@ -285,7 +273,7 @@ def run_process(
         "Rows skipped for TRAS": stats["tras_removed"],
         "SOs with duplicates": stats.get("duplicate_groups", 0),
         "Diskon found": diskon_report["diskon_count"],
-        "Rows needing review": len(set(missing) | set(diskon_report["review_rows"])),
+        "Rows needing review": len(missing),
         "Missing OLD meter": counts["old"],
         "Missing CARD": counts["card"],
         "Missing NEW meter": counts["new"],
@@ -304,6 +292,7 @@ def run_process(
         "output_path": str(output_path),
         "generated_input_path": generated_input_path,
         "new_rows": len(new_rows),
+        "processed_so_ids": list(new_so_set),
         "existing_rows": len(existing_sos),
         "missing_count": len(missing),
         "counts": counts,

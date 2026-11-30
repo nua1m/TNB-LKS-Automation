@@ -10,6 +10,7 @@ Data/
 dist/
 build/
 results/
+PDF Exports/
 payslip_launcher_error.log
 frontend/node_modules/
 

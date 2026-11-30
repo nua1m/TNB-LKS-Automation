@@ -30,6 +30,16 @@ The immediate product direction is internal operational use first: make the tool
 - optionally read one or more LKS `CLAIM` sheets and auto-fill the TNB salary calculation workbook
 - generate helper, installer, and supervisor payslips from a filled TNB calculation workbook
 - export payslips as both `.xlsx` and `.pdf`
+- show local run history and count each new SO only once on this computer; repeated SOs are free
+
+The History tab records completed LKS, merge, and payslip runs in
+`%LOCALAPPDATA%\TNB LKS Automation\history.sqlite3`, outside the app update folder.
+Only new SOs added by LKS generation count toward usage. Combining files and
+generating payslips do not add usage. History starts with the version that adds
+this feature; earlier runs are not imported. This is a local estimate, not a
+billing system: another computer has separate history, and the local database
+can be modified or deleted. Vendor login, server sync, and payment lock are not
+implemented yet. Those require an authoritative backend before charging vendors.
 
 ## Current Desktop Flow
 
@@ -152,10 +162,15 @@ balance first, the newer LKS second, then an output folder. Both inputs must be
 its manual CLAIM and ATTACHMENT edits, and creates files of up to 1,000 SOs.
 Any remainder becomes a separate balance file. ATTACHMENT pictures are pasted
 as embedded Excel image values, so the merge works without the TNB network.
-TRAS summary counts are not carried into merged files.
+TRAS counts from both input SUMMARY sheets are added by date in the first
+merged file. The balance file does not repeat them.
 
 The source files are opened read-only and are never overwritten. Close any
-generated output before merging again.
+generated output before merging again. Before Excel starts the merge, the app
+copies both source workbooks to a `backup` folder inside the selected output
+folder and verifies the copies. It stops if either backup fails. These backups
+can be large because they contain the embedded images; they are not deleted
+automatically.
 
 Install dependencies:
 

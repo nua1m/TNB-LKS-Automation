@@ -22,7 +22,34 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 
-type ModuleKey = "lks" | "payslip" | "merge";
+type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history";
+
+type PdfResult = {
+  output_dir: string;
+  summary_path: string;
+  claim_path: string;
+  attachment_paths: string[];
+  summary_dates: number;
+  claim_sos: number;
+  attachment_sos: number;
+};
+
+type HistoryData = {
+  total_runs: number;
+  unique_sos: number;
+  sync_status?: string;
+  error?: string;
+  runs: Array<{
+    id: string;
+    created_at: string;
+    operation: string;
+    source_label: string;
+    output_path: string;
+    processed_sos: number;
+    billable_sos: number;
+    repeated_sos: number;
+  }>;
+};
 
 type PayslipRunResult = Extract<
   DesktopEvent,
@@ -49,6 +76,8 @@ type DesktopEvent =
         generatedInputPath?: string;
         summary?: Record<string, string | number>;
         trasByDate?: Record<string, number>;
+        usage?: { billable_sos: number; repeated_sos: number };
+        historyError?: string;
       };
     }
   | {
@@ -78,8 +107,9 @@ type DesktopEvent =
   | {
       type: "runCompleted";
       module: "merge";
-      result: { paths: string[]; uniqueSos: number; duplicatesSkipped: number };
+      result: { paths: string[]; backupPaths: string[]; uniqueSos: number; duplicatesSkipped: number; trasCount: number };
     }
+  | { type: "runCompleted"; module: "pdf"; result: PdfResult }
   | { type: "runFailed"; module: ModuleKey; message: string };
 
 type DesktopInitialState = {
@@ -100,6 +130,7 @@ type DesktopBridge = {
     connect: (handler: (payload: string) => void) => void;
   };
   getInitialState: (callback: (value: string) => void) => void;
+  getHistory: (callback: (value: string) => void) => void;
   pickFile: (kind: string, callback: (value: string) => void) => void;
   pickLksFiles: (callback: (value: string) => void) => void;
   pickDirectory: (callback: (value: string) => void) => void;
@@ -109,6 +140,7 @@ type DesktopBridge = {
   startLks: (payloadJson: string) => void;
   startPayslip: (payloadJson: string) => void;
   startMerge: (payloadJson: string) => void;
+  startPdf: (payloadJson: string) => void;
   respondAppendConfirmation: (answer: boolean) => void;
 };
 
@@ -159,8 +191,17 @@ type MergeState = {
   newPath: string;
   outputDir: string;
   paths: string[];
+  backupPaths: string[];
   uniqueSos: number;
   duplicatesSkipped: number;
+  trasCount: number;
+  logLines: string[];
+};
+
+type PdfState = {
+  running: boolean;
+  inputPath: string;
+  result: PdfResult | null;
   logLines: string[];
 };
 
@@ -189,6 +230,16 @@ const moduleMeta: Record<
     title: "Combine LKS",
     description: "Merge completed LKS files and carry any balance into a separate file.",
   },
+  pdf: {
+    label: "Exports",
+    title: "PDF Conversion",
+    description: "Export a reviewed LKS workbook to SUMMARY + KPI, CLAIM, and four-page ATTACHMENT PDFs.",
+  },
+  history: {
+    label: "Records",
+    title: "History & Usage",
+    description: "Local run history. An SO is counted once on this computer, even if processed again.",
+  },
 };
 
 const lksSummarySchema: Array<{ key: string; label: string }> = [
@@ -214,6 +265,7 @@ function App() {
   const [supportEmail, setSupportEmail] = useState("syahmi@nuaim.my");
   const [supportPhone, setSupportPhone] = useState("+60 18 2605 390");
   const [toasts, setToasts] = useState<ToastState[]>([]);
+  const [history, setHistory] = useState<HistoryData | null>(null);
 
   const [lks, setLks] = useState<LksState>({
     running: false,
@@ -245,9 +297,18 @@ function App() {
     newPath: "",
     outputDir: "",
     paths: [],
+    backupPaths: [],
     uniqueSos: 0,
     duplicatesSkipped: 0,
+    trasCount: 0,
     logLines: ["No merge started yet."],
+  });
+
+  const [pdf, setPdf] = useState<PdfState>({
+    running: false,
+    inputPath: "",
+    result: null,
+    logLines: ["No conversion started yet."],
   });
 
   useEffect(() => {
@@ -314,6 +375,24 @@ function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (activeModule !== "history" || !bridge) return;
+    let cancelled = false;
+    bridgeCall<string>(bridge, "getHistory")
+      .then((raw) => { if (!cancelled) setHistory(JSON.parse(raw) as HistoryData); })
+      .catch((error) => { if (!cancelled) addToast("error", String(error)); });
+    return () => { cancelled = true; };
+  }, [activeModule, bridge]);
+
+  async function refreshHistory() {
+    if (!bridge) return;
+    try {
+      setHistory(JSON.parse(await bridgeCall<string>(bridge, "getHistory")) as HistoryData);
+    } catch (error) {
+      addToast("error", String(error));
+    }
+  }
+
   function handleBridgeEvent(rawPayload: string) {
     const payload = JSON.parse(rawPayload) as DesktopEvent;
 
@@ -342,6 +421,14 @@ function App() {
       setMerge((current) => ({
         ...current,
         logLines: appendUniqueLog(current.logLines, "No merge started yet.", payload.message),
+      }));
+      return;
+    }
+
+    if (payload.type === "log" && payload.module === "pdf") {
+      setPdf((current) => ({
+        ...current,
+        logLines: appendUniqueLog(current.logLines, "No conversion started yet.", payload.message),
       }));
       return;
     }
@@ -376,10 +463,17 @@ function App() {
         ...current,
         running: true,
         paths: [],
+        backupPaths: [],
         uniqueSos: 0,
         duplicatesSkipped: 0,
+        trasCount: 0,
         logLines: ["Starting merge..."],
       }));
+      return;
+    }
+
+    if (payload.type === "runStarted" && payload.module === "pdf") {
+      setPdf((current) => ({ ...current, running: true, result: null, logLines: ["Starting PDF conversion..."] }));
       return;
     }
 
@@ -415,6 +509,7 @@ function App() {
         ],
       }));
       addToast(payload.result.aborted ? "info" : "success", payload.result.aborted ? "LKS run was cancelled." : "LKS workbook generated.");
+      if (payload.result.historyError) addToast("error", `Usage history was not saved: ${payload.result.historyError}`);
       return;
     }
 
@@ -438,11 +533,19 @@ function App() {
         ...current,
         running: false,
         paths: payload.result.paths,
+        backupPaths: payload.result.backupPaths,
         uniqueSos: payload.result.uniqueSos,
         duplicatesSkipped: payload.result.duplicatesSkipped,
+        trasCount: payload.result.trasCount,
         logLines: [...current.logLines, "Merge completed."],
       }));
       addToast("success", "LKS files combined.");
+      return;
+    }
+
+    if (payload.type === "runCompleted" && payload.module === "pdf") {
+      setPdf((current) => ({ ...current, running: false, result: payload.result, logLines: [...current.logLines, "PDF conversion completed."] }));
+      addToast("success", "PDFs are ready.");
       return;
     }
 
@@ -479,6 +582,12 @@ function App() {
       addToast("error", payload.message);
       return;
     }
+
+    if (payload.type === "runFailed" && payload.module === "pdf") {
+      setPdf((current) => ({ ...current, running: false, logLines: [...current.logLines, `Conversion failed: ${payload.message}`] }));
+      addToast("error", payload.message);
+      return;
+    }
   }
 
   function addToast(level: ToastState["level"], message: string) {
@@ -489,7 +598,7 @@ function App() {
     }, 4200);
   }
 
-  async function browseFile(kind: "lksInput" | "calc" | "master" | "mergePrevious" | "mergeNew") {
+  async function browseFile(kind: "lksInput" | "calc" | "master" | "mergePrevious" | "mergeNew" | "pdfInput") {
     if (!bridge) {
       addToast("error", "Desktop bridge not ready.");
       return;
@@ -513,6 +622,9 @@ function App() {
       }
       if (kind === "mergeNew") {
         setMerge((current) => ({ ...current, newPath: selected }));
+      }
+      if (kind === "pdfInput") {
+        setPdf((current) => ({ ...current, inputPath: selected, result: null }));
       }
     } catch (error) {
       addToast("error", String(error));
@@ -638,12 +750,25 @@ function App() {
       addToast("error", "Select two different LKS files.");
       return;
     }
-    setMerge((current) => ({ ...current, running: true, paths: [], logLines: ["Starting merge..."] }));
+    setMerge((current) => ({ ...current, running: true, paths: [], backupPaths: [], logLines: ["Starting merge..."] }));
     bridge.startMerge(JSON.stringify({
       previousPath: merge.previousPath,
       newPath: merge.newPath,
       outputDir: merge.outputDir,
     }));
+  }
+
+  function startPdfRun() {
+    if (!bridge) {
+      addToast("error", "Desktop bridge not ready.");
+      return;
+    }
+    if (!pdf.inputPath.toLowerCase().endsWith(".xlsm")) {
+      addToast("error", "Select a completed LKS .xlsm workbook.");
+      return;
+    }
+    setPdf((current) => ({ ...current, running: true, result: null, logLines: ["Starting PDF conversion..."] }));
+    bridge.startPdf(JSON.stringify({ inputPath: pdf.inputPath }));
   }
 
   function respondAppendConfirmation(answer: boolean) {
@@ -1008,13 +1133,13 @@ function App() {
                   </Card>
                 </div>
               </div>
-            ) : (
+            ) : activeModule === "merge" ? (
               <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(440px,1fr)_minmax(480px,1fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
                       <CardTitle>Source Workbooks</CardTitle>
-                      <CardDescription>Select the previous balance first, then the new LKS.</CardDescription>
+                      <CardDescription>Select the previous balance first, then the new LKS. Both files are backed up before merging.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
                       <Field label="Previous balance LKS">
@@ -1040,6 +1165,9 @@ function App() {
                         <Button variant="secondary" disabled={merge.running || merge.paths.length === 0} onClick={() => bridge?.openPath(merge.outputDir)}>
                           Open Output Folder
                         </Button>
+                        <Button variant="secondary" disabled={merge.running || merge.backupPaths.length === 0} onClick={() => bridge?.openPath(directoryFromPath(merge.backupPaths[0]))}>
+                          Open Backup Folder
+                        </Button>
                       </div>
                     </CardContent>
                   </Card>
@@ -1063,7 +1191,9 @@ function App() {
                     <MetricGrid items={[
                       { key: "unique", label: "Unique SOs", value: merge.paths.length ? String(merge.uniqueSos) : "--" },
                       { key: "duplicates", label: "Duplicates skipped", value: merge.paths.length ? String(merge.duplicatesSkipped) : "--" },
+                      { key: "tras", label: "TRAS combined", value: merge.paths.length ? String(merge.trasCount) : "--" },
                       { key: "files", label: "Files created", value: merge.paths.length ? String(merge.paths.length) : "--" },
+                      { key: "backups", label: "Source backups", value: merge.backupPaths.length ? String(merge.backupPaths.length) : "--" },
                     ]} />
                     {merge.paths.length > 0 && (
                       <div className="space-y-2">
@@ -1081,6 +1211,94 @@ function App() {
                   </CardContent>
                 </Card>
               </div>
+            ) : activeModule === "pdf" ? (
+              <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(420px,0.9fr)_minmax(480px,1.1fr)]">
+                <div className="flex min-h-0 flex-col gap-3">
+                  <Card>
+                    <CardHeader>
+                      <CardTitle>Completed LKS Workbook</CardTitle>
+                      <CardDescription>Save your manual edits, then select the completed .xlsm file.</CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-4">
+                      <Field label="LKS workbook">
+                        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
+                          <Input value={pdf.inputPath} readOnly placeholder="Select completed .xlsm" />
+                          <Button variant="secondary" onClick={() => browseFile("pdfInput")} disabled={pdf.running}>Browse</Button>
+                        </div>
+                      </Field>
+                      <div className="flex flex-wrap gap-2.5">
+                        <Button onClick={startPdfRun} disabled={pdf.running}>Convert to PDF</Button>
+                        <Button variant="secondary" disabled={!pdf.result || pdf.running} onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open Output Folder</Button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">The original workbook is opened read-only. PDFs are saved beside it in a PDF Exports folder.</p>
+                    </CardContent>
+                  </Card>
+                  <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <CardHeader><CardTitle>Conversion Log</CardTitle></CardHeader>
+                    <CardContent className="min-h-0 flex-1">
+                      <ScrollArea className="h-full rounded-xl border border-border bg-muted/40 p-3.5">
+                        <div className="space-y-2 text-sm">{pdf.logLines.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}</div>
+                      </ScrollArea>
+                    </CardContent>
+                  </Card>
+                </div>
+                <Card className="flex min-h-0 flex-col overflow-hidden">
+                  <CardHeader>
+                    <CardTitle>Generated PDFs</CardTitle>
+                    <CardDescription>SUMMARY and KPI together, CLAIM, and ATTACHMENT in four-page parts.</CardDescription>
+                  </CardHeader>
+                  <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
+                    <MetricGrid items={[
+                      { key: "dates", label: "Summary dates", value: pdf.result ? String(pdf.result.summary_dates) : "--" },
+                      { key: "claim", label: "CLAIM SOs", value: pdf.result ? String(pdf.result.claim_sos) : "--" },
+                      { key: "attachment", label: "ATTACHMENT SOs", value: pdf.result ? String(pdf.result.attachment_sos) : "--" },
+                      { key: "parts", label: "ATTACHMENT PDFs", value: pdf.result ? String(pdf.result.attachment_paths.length) : "--" },
+                    ]} />
+                    {pdf.result && [
+                      { label: "SUMMARY + KPI", path: pdf.result.summary_path },
+                      { label: "CLAIM", path: pdf.result.claim_path },
+                      ...pdf.result.attachment_paths.map((path, index) => ({ label: `ATTACHMENT Part ${index + 1}`, path })),
+                    ].map((item) => (
+                      <div key={item.path} className="flex min-w-0 items-center justify-between gap-3 rounded-xl border border-border px-4 py-3">
+                        <div className="min-w-0"><p className="text-sm font-medium">{item.label}</p><p className="truncate text-xs text-muted-foreground" title={item.path}>{basename(item.path)}</p></div>
+                        <Button variant="secondary" onClick={() => bridge?.openPath(item.path)}>Open</Button>
+                      </div>
+                    ))}
+                  </CardContent>
+                </Card>
+              </div>
+            ) : (
+              <Card className="h-full min-h-0 overflow-hidden">
+                <CardHeader className="flex-row items-center justify-between space-y-0">
+                  <div>
+                    <CardTitle>Run History</CardTitle>
+                    <CardDescription>Stored on this computer. No server sync or payment lock yet.</CardDescription>
+                  </div>
+                  <Button variant="secondary" onClick={refreshHistory}>Refresh</Button>
+                </CardHeader>
+                <CardContent className="flex h-[calc(100%-100px)] min-h-0 flex-col gap-4">
+                  {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Runs recorded</p><p className="text-2xl font-semibold">{history?.total_runs ?? "--"}</p></div>
+                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">New unique SOs</p><p className="text-2xl font-semibold">{history?.unique_sos ?? "--"}</p></div>
+                  </div>
+                  <p className="text-xs text-muted-foreground">Counts start when this update is installed. Repeated SOs on this computer are not counted again. This is not yet a verified billing total across devices.</p>
+                  <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border">
+                    <div className="divide-y divide-border">
+                      {history?.runs.length === 0 && <p className="p-4 text-sm text-muted-foreground">No runs recorded yet.</p>}
+                      {history?.runs.map((run) => (
+                        <div key={run.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-4">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium" title={run.source_label}>{run.operation.toUpperCase()} · {run.source_label}</p>
+                            <p className="text-xs text-muted-foreground">{new Date(run.created_at).toLocaleString()} · Processed {run.processed_sos} · New {run.billable_sos} · Repeated {run.repeated_sos}</p>
+                          </div>
+                          <Button variant="secondary" disabled={!run.output_path} onClick={() => bridge?.openPath(run.output_path)}>Open</Button>
+                        </div>
+                      ))}
+                    </div>
+                  </ScrollArea>
+                </CardContent>
+              </Card>
             )}
           </div>
         </main>

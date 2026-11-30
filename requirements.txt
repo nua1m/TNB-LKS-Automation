@@ -6,3 +6,4 @@ xlwings
 requests
 beautifulsoup4
 PySide6
+pypdf
