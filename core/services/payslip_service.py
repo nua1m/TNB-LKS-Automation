@@ -398,7 +398,7 @@ def load_claim_counts(lks_paths: list[Path]) -> ClaimCountSummary:
                 remarks_2 = _as_text(
                     worksheet.cell(row=row_idx, column=column_map.get("remarks_2", 0)).value
                 ).upper() if column_map.get("remarks_2") else ""
-                is_kiv = "KIV" in remarks_2
+                is_kiv = "KIV" in remarks_2 or "APPOINTMENT" in remarks_2
 
                 total_rows += 1
                 file_total_rows += 1

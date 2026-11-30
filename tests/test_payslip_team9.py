@@ -42,6 +42,30 @@ class PayslipTeam9Tests(unittest.TestCase):
         self.assertEqual(summary.counts_by_team["KMRT0009"], (1, 0, 0, 1, 0, 0))
         self.assertEqual(summary.kiv_counts_by_team["KMRT0009"], (1, 0))
 
+    def test_appointment_uses_kiv_rates_once(self):
+        workbook = load_workbook(self.lks_path)
+        try:
+            sheet = workbook["CLAIM"]
+            sheet.append(["KMRT0009", "02", "HARI BIASA", "appointment"])
+            sheet.append(["KMRT0009", "01", "HARI BIASA", "KIV / APPOINTMENT"])
+            workbook.save(self.lks_path)
+        finally:
+            workbook.close()
+
+        summary = load_claim_counts([self.lks_path])
+        self.assertEqual(summary.counted_rows, 5)
+        self.assertEqual(summary.counts_by_team["KMRT0009"], (1, 0, 0, 1, 0, 0))
+        self.assertEqual(summary.kiv_counts_by_team["KMRT0009"], (2, 1))
+        calc_path, _ = create_calculation_workbook(
+            DEFAULT_CALC_PATH, self.root, "November 2026", date(2026, 11, 30), [self.lks_path]
+        )
+        calculation = load_workbook(calc_path, read_only=True)
+        try:
+            self.assertEqual(calculation[ADDITIONAL_TEAM_SHEET]["I5"].value, 2)
+            self.assertEqual(calculation[ADDITIONAL_TEAM_SHEET]["J5"].value, 1)
+        finally:
+            calculation.close()
+
     def test_calculation_sheet_includes_team9_and_supervisor(self):
         path, _ = create_calculation_workbook(
             DEFAULT_CALC_PATH, self.root, "November 2026", date(2026, 11, 30), [self.lks_path]
