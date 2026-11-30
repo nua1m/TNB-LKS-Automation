@@ -22,7 +22,7 @@ from core.services.payslip_service import (
 )
 from main import run_process
 from ui_theme import apply_app_palette
-from updater import APP_DIR
+from updater import APP_DIR, get_latest_release, should_update
 
 try:
     from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
@@ -209,6 +209,17 @@ class WebPdfWorker(QObject):
         self.finished.emit(result)
 
 
+class WebUpdateWorker(QObject):
+    finished = Signal(dict)
+
+    def run(self) -> None:
+        try:
+            release = get_latest_release()
+            self.finished.emit({"release": release})
+        except Exception as exc:
+            self.finished.emit({"error": str(exc)})
+
+
 class Bridge(QObject):
     eventEmitted = Signal(str)
     queuedEvent = Signal(str)
@@ -224,6 +235,8 @@ class Bridge(QObject):
         self.merge_worker: WebMergeWorker | None = None
         self.pdf_thread: QThread | None = None
         self.pdf_worker: WebPdfWorker | None = None
+        self.update_thread: QThread | None = None
+        self.update_worker: WebUpdateWorker | None = None
         self.queuedEvent.connect(self._dispatch_event)
 
     def _emit(self, payload: dict) -> None:
@@ -232,15 +245,6 @@ class Bridge(QObject):
     @Slot(str)
     def _dispatch_event(self, payload_json: str) -> None:
         self.eventEmitted.emit(payload_json)
-        try:
-            script = (
-                "if (window.__tnbDispatchEvent) { "
-                f"window.__tnbDispatchEvent({json.dumps(payload_json)});"
-                " }"
-            )
-            self.window.view.page().runJavaScript(script)
-        except Exception:
-            pass
 
     @staticmethod
     def _clean_log_message(message: str) -> str:
@@ -355,10 +359,38 @@ class Bridge(QObject):
 
     @Slot(str)
     def checkUpdates(self, _module: str = "") -> None:
-        updater_script = APP_DIR / "updater.py"
+        if self.update_thread is not None:
+            return
+        self.update_thread = QThread(self.window)
+        self.update_worker = WebUpdateWorker()
+        self.update_worker.moveToThread(self.update_thread)
+        self.update_thread.started.connect(self.update_worker.run)
+        self.update_worker.finished.connect(self._handle_update_check)
+        self.update_worker.finished.connect(self.update_thread.quit)
+        self.update_thread.finished.connect(self.update_worker.deleteLater)
+        self.update_thread.finished.connect(self.update_thread.deleteLater)
+        self.update_thread.finished.connect(self._clear_update_check)
+        self.update_thread.start()
+
+    @Slot()
+    def _clear_update_check(self) -> None:
+        self.update_worker = None
+        self.update_thread = None
+
+    @Slot(dict)
+    def _handle_update_check(self, result: dict) -> None:
+        if result.get("error"):
+            self._emit({"type": "toast", "level": "error", "message": f"Could not check for updates: {result['error']}"})
+            return
+        release = result.get("release")
+        if not release or not release.get("version"):
+            self._emit({"type": "toast", "level": "info", "message": "No release is available yet."})
+            return
+        if not should_update(VERSION, release["version"]):
+            self._emit({"type": "toast", "level": "success", "message": f"You are up to date (v{VERSION})."})
+            return
         try:
-            subprocess.Popen([sys.executable, str(updater_script), "--check-only"], cwd=str(APP_DIR))
-            self._emit({"type": "toast", "level": "info", "message": "Update check started."})
+            subprocess.Popen([sys.executable, str(APP_DIR / "updater.py"), "--check-only"], cwd=str(APP_DIR))
         except Exception as exc:
             self._emit({"type": "toast", "level": "error", "message": str(exc)})
 

@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -128,6 +129,7 @@ type DesktopInitialState = {
 type DesktopBridge = {
   eventEmitted: {
     connect: (handler: (payload: string) => void) => void;
+    disconnect: (handler: (payload: string) => void) => void;
   };
   getInitialState: (callback: (value: string) => void) => void;
   getHistory: (callback: (value: string) => void) => void;
@@ -147,7 +149,6 @@ type DesktopBridge = {
 declare global {
   interface Window {
     qt?: unknown;
-    __tnbDispatchEvent?: (payload: string) => void;
     QWebChannel?: new (
       transport: unknown,
       callback: (channel: { objects: { bridge: DesktopBridge } }) => void,
@@ -314,14 +315,7 @@ function App() {
   useEffect(() => {
     let cancelled = false;
     let attempts = 0;
-
-    window.__tnbDispatchEvent = (payload: string) => {
-      try {
-        handleBridgeEvent(payload);
-      } catch (error) {
-        addToast("error", `UI event error: ${String(error)}`);
-      }
-    };
+    let eventSubscription: { bridge: DesktopBridge; handler: (payload: string) => void } | null = null;
 
     const connectBridge = () => {
       if (cancelled) {
@@ -347,7 +341,15 @@ function App() {
 
           const nextBridge = channel.objects.bridge;
           setBridge(nextBridge);
-          nextBridge.eventEmitted.connect((payload) => handleBridgeEvent(payload));
+          const handler = (payload: string) => {
+            try {
+              handleBridgeEvent(payload);
+            } catch (error) {
+              addToast("error", `UI event error: ${String(error)}`);
+            }
+          };
+          nextBridge.eventEmitted.connect(handler);
+          eventSubscription = { bridge: nextBridge, handler };
           bridgeCall<string>(nextBridge, "getInitialState")
             .then((raw) => {
               const initial = JSON.parse(raw) as DesktopInitialState;
@@ -371,7 +373,7 @@ function App() {
 
     return () => {
       cancelled = true;
-      delete window.__tnbDispatchEvent;
+      eventSubscription?.bridge.eventEmitted.disconnect(eventSubscription.handler);
     };
   }, []);
 
@@ -1345,7 +1347,7 @@ function App() {
         </DialogContent>
       </Dialog>
 
-      <div className="fixed bottom-6 right-6 z-50 flex flex-col gap-3">
+      {createPortal(<div className="pointer-events-none fixed bottom-6 right-6 z-[60] flex flex-col gap-3" role="status" aria-live="polite">
         {toasts.map((toast) => (
           <div
             key={toast.id}
@@ -1361,7 +1363,7 @@ function App() {
             <p className="mt-1 text-sm text-muted-foreground">{toast.message}</p>
           </div>
         ))}
-      </div>
+      </div>, document.body)}
     </>
   );
 }
