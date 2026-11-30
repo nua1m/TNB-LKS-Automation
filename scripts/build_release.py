@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -26,40 +27,24 @@ INCLUDE_FILES = [
     "ui_theme.py",
     "updater.py",
     "LKS Template (M).xlsm",
+    "docs/RELEASE_PROCESS.md",
+    "docs/Auto-Payslip/TNBGAJICALCULATION.xlsx",
+    "docs/Auto-Payslip/CONSTRUCTION TEAM BSG.xlsx",
+    "docs/Auto-Payslip/Masburan Salary Template.xlsx",
+    "web_ui/index.html",
 ]
 
-INCLUDE_DIRS = [
-    "core",
-    "ui",
-    "docs",
-    "web_ui",
+PYTHON_PATTERNS = [
+    "core/*.py",
+    "core/services/*.py",
+    "ui/*.py",
 ]
 
-EXCLUDE_DIR_NAMES = {
-    "__pycache__",
-    ".git",
-    ".venv",
-    "dist",
-    "build",
-    "uploads",
-    "results",
-}
-
-EXCLUDE_SUFFIXES = {
-    ".pyc",
-}
+ASSET_REFERENCE = re.compile(r'(?:src|href)="\./(assets/[A-Za-z0-9_.-]+\.(?:js|css))"')
 
 
 def get_version() -> str:
     return VERSION_FILE.read_text(encoding="utf-8").strip()
-
-
-def should_exclude(path: Path) -> bool:
-    return (
-        any(part in EXCLUDE_DIR_NAMES for part in path.parts)
-        or path.suffix in EXCLUDE_SUFFIXES
-        or path.name.startswith("~$")
-    )
 
 
 def iter_release_files() -> list[Path]:
@@ -67,17 +52,22 @@ def iter_release_files() -> list[Path]:
 
     for relative_name in INCLUDE_FILES:
         candidate = PROJECT_ROOT / relative_name
-        if not candidate.exists():
+        if not candidate.is_file():
             raise FileNotFoundError(f"Required release file not found: {relative_name}")
         files.append(candidate)
 
-    for relative_dir in INCLUDE_DIRS:
-        root = PROJECT_ROOT / relative_dir
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if path.is_file() and not should_exclude(path.relative_to(PROJECT_ROOT)):
-                files.append(path)
+    for pattern in PYTHON_PATTERNS:
+        files.extend(path for path in PROJECT_ROOT.glob(pattern) if path.is_file())
+
+    html = (PROJECT_ROOT / "web_ui/index.html").read_text(encoding="utf-8")
+    assets = set(ASSET_REFERENCE.findall(html))
+    if not any(asset.endswith(".js") for asset in assets):
+        raise ValueError("web_ui/index.html does not reference a JavaScript bundle")
+    for asset in sorted(assets):
+        path = PROJECT_ROOT / "web_ui" / asset
+        if not path.is_file():
+            raise FileNotFoundError(f"Referenced UI asset not found: web_ui/{asset}")
+        files.append(path)
 
     # Preserve order while removing duplicates.
     unique_files: list[Path] = []

@@ -33,8 +33,9 @@ The build script includes:
 - `README.md`
 - `requirements.txt`
 - `LKS Template (M).xlsm`
-- `core/`
-- `ui/`
+- Python modules under `core/` and `ui/`
+- `web_ui/index.html` and only its referenced JavaScript/CSS bundles
+- `docs/RELEASE_PROCESS.md` and the three required payslip workbooks
 
 The build script excludes runtime and local-machine state such as:
 
@@ -46,6 +47,7 @@ The build script excludes runtime and local-machine state such as:
 - `results/`
 - `__pycache__/`
 - `*.pyc`
+- any other `docs/` files, including sample LKS and local notes
 
 ## Local Release Build
 
