@@ -8,6 +8,7 @@ from pathlib import Path
 
 import xlwings as xw
 from openpyxl import load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
 from shutil import copy2
 
 try:
@@ -26,8 +27,10 @@ DEFAULT_LKS_SAMPLE_PATH = AUTO_PAYSLIP_DIR / "LKS Sample.xlsm"
 
 SUPERVISOR_CODE = "KMRS0001"
 FIXED_DEDUCTION_TOTAL = 180.0
-VALID_TEAM_CODES = tuple(f"KMRT{index:04d}" for index in range(1, 9))
+VALID_TEAM_CODES = tuple(f"KMRT{index:04d}" for index in range(1, 10))
 TEAM_CODE_SET = set(VALID_TEAM_CODES)
+ADDITIONAL_TEAM_SHEET = "ADDITIONAL TEAMS"
+ADDITIONAL_TEAM_START_ROW = 5
 
 COUNT_CELL_ORDER = ("C", "D", "E", "F", "G", "H")
 COUNT_TEMPLATE_ROWS = (14, 15, 16, 17, 18, 19)
@@ -487,6 +490,8 @@ def create_calculation_workbook(
                 worksheet[f"G{kiv_row_idx}"] = 0
                 worksheet[f"H{kiv_row_idx}"] = 0
 
+        _write_additional_team_calculations(workbook, claim_summary, set(row_by_team))
+
         if hasattr(workbook, "calculation") and workbook.calculation is not None:
             workbook.calculation.calcMode = "auto"
             workbook.calculation.fullCalcOnLoad = True
@@ -500,6 +505,67 @@ def create_calculation_workbook(
         return output_path, claim_summary
     finally:
         workbook.close()
+
+
+def _write_additional_team_calculations(workbook, claim_summary: ClaimCountSummary, main_teams: set[str]) -> None:
+    extra_teams = [code for code in VALID_TEAM_CODES if code not in main_teams]
+    sheet = workbook[ADDITIONAL_TEAM_SHEET] if ADDITIONAL_TEAM_SHEET in workbook else workbook.create_sheet(ADDITIONAL_TEAM_SHEET)
+    sheet["B1"] = "ADDITIONAL TEAM SALARY CALCULATION"
+    sheet["B2"] = "Enter counts in C:J. Salary cells recalculate in Excel; LKS import fills counts automatically."
+    sheet.freeze_panes = "C5"
+    sheet.column_dimensions["B"].width = 16
+    for column in "CDEFGHIJ":
+        sheet.column_dimensions[column].width = 12
+    for column in "KLMNOPQ":
+        sheet.column_dimensions[column].width = 18
+    headers = (
+        "Team", "HB PH1", "HB PH3", "HM PH1", "HM PH3", "CU PH1", "CU PH3",
+        "KIV PH1", "KIV PH3", "Helper base", "Installer base", "Helper gross",
+        "Installer gross", "Helper net", "Installer net", "Supervisor add-on",
+    )
+    for column, label in enumerate(headers, start=2):
+        cell = sheet.cell(4, column, label)
+        cell.fill = PatternFill("solid", fgColor="24374A")
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    sheet.row_dimensions[4].height = 30
+
+    for row, team_code in enumerate(extra_teams, start=ADDITIONAL_TEAM_START_ROW):
+        sheet[f"B{row}"] = team_code
+        for column, value in zip("CDEFGH", claim_summary.counts_by_team[team_code]):
+            sheet[f"{column}{row}"] = value
+        for column, value in zip("IJ", claim_summary.kiv_counts_by_team[team_code]):
+            sheet[f"{column}{row}"] = value
+        for role, column in (("helper", "K"), ("installer", "L")):
+            terms = [f"{source}{row}*{rate:g}" for source, rate in zip("CDEFGH", ROLE_RATES[role])]
+            sheet[f"{column}{row}"] = "=" + "+".join(terms)
+        sheet[f"M{row}"] = f"=K{row}+I{row}*{KIV_ROLE_RATES['helper'][0]:g}+J{row}*{KIV_ROLE_RATES['helper'][1]:g}"
+        sheet[f"N{row}"] = f"=L{row}+I{row}*{KIV_ROLE_RATES['installer'][0]:g}+J{row}*{KIV_ROLE_RATES['installer'][1]:g}"
+        sheet[f"O{row}"] = f"=M{row}-{FIXED_DEDUCTION_TOTAL:g}"
+        sheet[f"P{row}"] = f"=N{row}-{FIXED_DEDUCTION_TOTAL:g}"
+        sheet[f"Q{row}"] = f"=(C{row}+D{row})*3+SUM(E{row}:H{row})*4+SUM(I{row}:J{row})*4"
+        for column in "CDEFGHIJ":
+            sheet[f"{column}{row}"].fill = PatternFill("solid", fgColor="EAF2FA")
+        for column in "KLMNOPQ":
+            sheet[f"{column}{row}"].number_format = "#,##0.00"
+
+    if extra_teams:
+        main = workbook[workbook.sheetnames[0]]
+        current = str(main[f"J{SUPERVISOR_ROW}"].value or "0")
+        last_row = ADDITIONAL_TEAM_START_ROW + len(extra_teams) - 1
+        existing_range = re.search(rf"'{re.escape(ADDITIONAL_TEAM_SHEET)}'!Q\d+:Q\d+", current)
+        if existing_range:
+            main[f"J{SUPERVISOR_ROW}"] = current.replace(
+                existing_range.group(),
+                f"'{ADDITIONAL_TEAM_SHEET}'!Q{ADDITIONAL_TEAM_START_ROW}:Q{last_row}",
+            )
+        elif ADDITIONAL_TEAM_SHEET in current:
+            raise ValueError("Supervisor formula has an unrecognized additional-team reference.")
+        else:
+            base = current[1:] if current.startswith("=") else current
+            main[f"J{SUPERVISOR_ROW}"] = (
+                f"=({base})+SUM('{ADDITIONAL_TEAM_SHEET}'!Q{ADDITIONAL_TEAM_START_ROW}:Q{last_row})"
+            )
 
 
 def format_claim_summary_lines(claim_summary: ClaimCountSummary) -> list[str]:
@@ -638,20 +704,44 @@ def load_calculation(calc_path: Path) -> tuple[list[TeamCalculation], Supervisor
                 )
             )
 
+        extra_counts = [0.0] * 6
+        extra_kiv_counts = [0.0] * 2
+        if ADDITIONAL_TEAM_SHEET in workbook:
+            extra_sheet = workbook[ADDITIONAL_TEAM_SHEET]
+            known_teams = {item.team_code for item in team_calculations}
+            for row_idx in range(ADDITIONAL_TEAM_START_ROW, extra_sheet.max_row + 1):
+                team_code = _normalize_team_code(_as_text(extra_sheet[f"B{row_idx}"].value))
+                if not team_code or team_code in known_teams:
+                    continue
+                counts = tuple(_as_float(extra_sheet[f"{column}{row_idx}"].value) for column in "CDEFGH")
+                kiv_counts = tuple(_as_float(extra_sheet[f"{column}{row_idx}"].value) for column in "IJ")
+                extra_counts = [total + value for total, value in zip(extra_counts, counts)]
+                extra_kiv_counts = [total + value for total, value in zip(extra_kiv_counts, kiv_counts)]
+                team_calculations.append(
+                    TeamCalculation(
+                        team_code=team_code,
+                        counts=counts,
+                        kiv_counts=kiv_counts,
+                        helper_base_gross=_as_float(extra_sheet[f"K{row_idx}"].value),
+                        installer_base_gross=_as_float(extra_sheet[f"L{row_idx}"].value),
+                        helper_final_gross=_as_float(extra_sheet[f"M{row_idx}"].value),
+                        installer_final_gross=_as_float(extra_sheet[f"N{row_idx}"].value),
+                        helper_final_net=_as_float(extra_sheet[f"O{row_idx}"].value),
+                        installer_final_net=_as_float(extra_sheet[f"P{row_idx}"].value),
+                    )
+                )
+                known_teams.add(team_code)
+
         supervisor = SupervisorCalculation(
-            counts=(
-                _as_float(worksheet["C13"].value),
-                _as_float(worksheet["D13"].value),
-                _as_float(worksheet["E13"].value),
-                _as_float(worksheet["F13"].value),
-                _as_float(worksheet["G13"].value),
-                _as_float(worksheet["H13"].value),
+            counts=tuple(
+                _as_float(worksheet[f"{column}13"].value) + extra_counts[index]
+                for index, column in enumerate("CDEFGH")
             ),
             gross=_as_float(worksheet[f"J{SUPERVISOR_ROW}"].value),
             net=_as_float(worksheet[f"P{SUPERVISOR_ROW}"].value),
             kiv_counts=(
-                sum(values[0] for values in kiv_counts_by_team.values()),
-                sum(values[1] for values in kiv_counts_by_team.values()),
+                sum(values[0] for values in kiv_counts_by_team.values()) + extra_kiv_counts[0],
+                sum(values[1] for values in kiv_counts_by_team.values()) + extra_kiv_counts[1],
             ),
         )
         return team_calculations, supervisor
