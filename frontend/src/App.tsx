@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Badge } from "@/components/ui/badge";
@@ -22,8 +22,16 @@ import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
+import { acceptBridgeEvent } from "@/lib/bridge-events";
 
 type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history";
+type FeatureKey = Exclude<ModuleKey, "history">;
+type VendorProfile = {
+  vendor_id: string;
+  vendor_name: string;
+  device_id: string;
+  features: Record<FeatureKey, boolean>;
+};
 
 type PdfResult = {
   output_dir: string;
@@ -36,6 +44,7 @@ type PdfResult = {
 };
 
 type HistoryData = {
+  legacy_runs?: number;
   total_runs: number;
   unique_sos: number;
   sync_status?: string;
@@ -114,6 +123,8 @@ type DesktopEvent =
   | { type: "runFailed"; module: ModuleKey; message: string };
 
 type DesktopInitialState = {
+  profile: VendorProfile | null;
+  profileError: string;
   version: string;
   supportEmail: string;
   supportPhone: string;
@@ -132,7 +143,8 @@ type DesktopBridge = {
     disconnect: (handler: (payload: string) => void) => void;
   };
   getInitialState: (callback: (value: string) => void) => void;
-  getHistory: (callback: (value: string) => void) => void;
+  getHistory: (legacy: boolean, callback: (value: string) => void) => void;
+  setupVendor: (payload: string, callback: (value: string) => void) => void;
   pickFile: (kind: string, callback: (value: string) => void) => void;
   pickLksFiles: (callback: (value: string) => void) => void;
   pickDirectory: (callback: (value: string) => void) => void;
@@ -149,6 +161,7 @@ type DesktopBridge = {
 declare global {
   interface Window {
     qt?: unknown;
+    __tnbDispatchEvent?: (payload: string) => void;
     QWebChannel?: new (
       transport: unknown,
       callback: (channel: { objects: { bridge: DesktopBridge } }) => void,
@@ -257,6 +270,16 @@ const lksSummarySchema: Array<{ key: string; label: string }> = [
 ];
 
 function App() {
+  const seenEventIds = useRef(new Set<string>());
+  const [profile, setProfile] = useState<VendorProfile | null>(null);
+  const [setupReady, setSetupReady] = useState(false);
+  const [setupError, setSetupError] = useState("");
+  const [profileError, setProfileError] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [vendorId, setVendorId] = useState("");
+  const [vendorName, setVendorName] = useState("");
+  const [features, setFeatures] = useState<Record<FeatureKey, boolean>>({ lks: true, merge: true, pdf: true, payslip: false });
+  const [legacyHistory, setLegacyHistory] = useState(false);
   const [bridge, setBridge] = useState<DesktopBridge | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleKey>("lks");
   const [infoOpen, setInfoOpen] = useState(false);
@@ -316,6 +339,15 @@ function App() {
     let cancelled = false;
     let attempts = 0;
     let eventSubscription: { bridge: DesktopBridge; handler: (payload: string) => void } | null = null;
+    const handler = (payload: string) => {
+      if (cancelled) return;
+      try {
+        handleBridgeEvent(payload);
+      } catch (error) {
+        addToast("error", `UI event error: ${String(error)}`);
+      }
+    };
+    window.__tnbDispatchEvent = handler;
 
     const connectBridge = () => {
       if (cancelled) {
@@ -341,18 +373,15 @@ function App() {
 
           const nextBridge = channel.objects.bridge;
           setBridge(nextBridge);
-          const handler = (payload: string) => {
-            try {
-              handleBridgeEvent(payload);
-            } catch (error) {
-              addToast("error", `UI event error: ${String(error)}`);
-            }
-          };
           nextBridge.eventEmitted.connect(handler);
           eventSubscription = { bridge: nextBridge, handler };
           bridgeCall<string>(nextBridge, "getInitialState")
             .then((raw) => {
               const initial = JSON.parse(raw) as DesktopInitialState;
+              setProfile(initial.profile);
+              setProfileError(initial.profileError || "");
+              setSetupReady(true);
+              if (initial.profile && !initial.profile.features.lks) setActiveModule("history");
               setVersion(initial.version || "0.0.0");
               setSupportEmail(initial.supportEmail || "syahmi@nuaim.my");
               setSupportPhone(initial.supportPhone || "+60 18 2605 390");
@@ -374,29 +403,47 @@ function App() {
     return () => {
       cancelled = true;
       eventSubscription?.bridge.eventEmitted.disconnect(eventSubscription.handler);
+      if (window.__tnbDispatchEvent === handler) delete window.__tnbDispatchEvent;
     };
   }, []);
 
   useEffect(() => {
-    if (activeModule !== "history" || !bridge) return;
+    if (activeModule !== "history" || !bridge || !profile) return;
     let cancelled = false;
-    bridgeCall<string>(bridge, "getHistory")
+    bridgeCall<string>(bridge, "getHistory", legacyHistory)
       .then((raw) => { if (!cancelled) setHistory(JSON.parse(raw) as HistoryData); })
       .catch((error) => { if (!cancelled) addToast("error", String(error)); });
     return () => { cancelled = true; };
-  }, [activeModule, bridge]);
+  }, [activeModule, bridge, profile, legacyHistory]);
 
   async function refreshHistory() {
     if (!bridge) return;
     try {
-      setHistory(JSON.parse(await bridgeCall<string>(bridge, "getHistory")) as HistoryData);
+      setHistory(JSON.parse(await bridgeCall<string>(bridge, "getHistory", legacyHistory)) as HistoryData);
     } catch (error) {
       addToast("error", String(error));
     }
   }
 
+  async function saveVendorProfile() {
+    if (!bridge || savingProfile) return;
+    setSavingProfile(true);
+    setSetupError("");
+    try {
+      const result = JSON.parse(await bridgeCall<string>(bridge, "setupVendor", JSON.stringify({ vendorId, vendorName, features })));
+      if (result.error) throw new Error(result.error);
+      setProfile(result.profile as VendorProfile);
+      setActiveModule(result.profile.features.lks ? "lks" : "history");
+    } catch (error) {
+      setSetupError(String(error));
+    } finally {
+      setSavingProfile(false);
+    }
+  }
+
   function handleBridgeEvent(rawPayload: string) {
-    const payload = JSON.parse(rawPayload) as DesktopEvent;
+    const payload = JSON.parse(rawPayload) as DesktopEvent & { eventId?: string };
+    if (!acceptBridgeEvent(seenEventIds.current, payload.eventId)) return;
 
     if (payload.type === "toast") {
       addToast(payload.level || "info", payload.message);
@@ -799,7 +846,7 @@ function App() {
           <Separator className="my-4" />
 
           <nav className="space-y-2">
-            {Object.entries(moduleMeta).map(([key, value]) => (
+            {Object.entries(moduleMeta).filter(([key]) => profile && (key === "history" || profile.features[key as FeatureKey])).map(([key, value]) => (
               <button
                 key={key}
                 type="button"
@@ -847,7 +894,7 @@ function App() {
           </header>
 
           <div className="min-h-0 flex-1 overflow-hidden">
-            {activeModule === "lks" ? (
+            {!profile ? <p className="text-sm text-muted-foreground">Complete installation setup to continue.</p> : activeModule === "lks" ? (
               <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(420px,0.95fr)_minmax(480px,1.05fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
@@ -1279,12 +1326,13 @@ function App() {
                   <Button variant="secondary" onClick={refreshHistory}>Refresh</Button>
                 </CardHeader>
                 <CardContent className="flex h-[calc(100%-100px)] min-h-0 flex-col gap-4">
+                  {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); }} />Show legacy history (unassigned, not this vendor's usage)</label>}
                   {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
                   <div className="grid grid-cols-2 gap-3">
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Runs recorded</p><p className="text-2xl font-semibold">{history?.total_runs ?? "--"}</p></div>
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">New unique SOs</p><p className="text-2xl font-semibold">{history?.unique_sos ?? "--"}</p></div>
                   </div>
-                  <p className="text-xs text-muted-foreground">Counts start when this update is installed. Repeated SOs on this computer are not counted again. This is not yet a verified billing total across devices.</p>
+                  <p className="text-xs text-muted-foreground">{legacyHistory ? "Historical runs are preserved without changing their vendor. They are excluded from the new vendor totals." : "Vendor counts start at setup. Legacy SOs are not deduplicated against new runs. Counts are local, not verified billing totals across devices."}</p>
                   <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border">
                     <div className="divide-y divide-border">
                       {history?.runs.length === 0 && <p className="p-4 text-sm text-muted-foreground">No runs recorded yet.</p>}
@@ -1306,6 +1354,23 @@ function App() {
         </main>
       </div>
 
+      <Dialog open={setupReady && !profile}>
+        <DialogContent onEscapeKeyDown={(event) => event.preventDefault()} onPointerDownOutside={(event) => event.preventDefault()}>
+          <DialogHeader>
+            <DialogTitle>Set up this installation</DialogTitle>
+            <DialogDescription>Installer setup. Use the same vendor ID on every laptop belonging to the company. Each installation gets its own device ID.</DialogDescription>
+          </DialogHeader>
+          {profileError ? <p role="alert" className="text-sm text-destructive">{profileError} Contact support before continuing; existing data has not been reset.</p> : <>
+            <Field label="Vendor ID"><Input value={vendorId} onChange={(event) => setVendorId(event.target.value)} placeholder="e.g. bs-global" maxLength={64} disabled={savingProfile} /></Field>
+            <Field label="Vendor name"><Input value={vendorName} onChange={(event) => setVendorName(event.target.value)} placeholder="e.g. BS Global Ventures" maxLength={120} disabled={savingProfile} /></Field>
+            <fieldset className="space-y-2"><legend className="mb-2 text-sm font-medium">Enabled features</legend>{(Object.keys(features) as FeatureKey[]).map((key) => <label key={key} className="flex items-center gap-2 text-sm"><input type="checkbox" checked={features[key]} disabled={savingProfile} onChange={(event) => setFeatures((current) => ({ ...current, [key]: event.target.checked }))} />{moduleMeta[key].label}</label>)}</fieldset>
+            <p className="text-xs text-muted-foreground">Payslip is off by default. Enable it for BS Global. Existing history stays unassigned and is not billed or transferred. This profile is local configuration, not online activation.</p>
+            {setupError && <p role="alert" className="text-sm text-destructive">{setupError}</p>}
+            <Button disabled={savingProfile || !vendorId.trim() || !vendorName.trim()} onClick={saveVendorProfile}>{savingProfile ? "Saving..." : "Save installation profile"}</Button>
+          </>}
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
         <DialogContent>
           <DialogHeader>
@@ -1317,6 +1382,9 @@ function App() {
           </DialogHeader>
           <div className="grid gap-3">
             <InfoRow label="Version" value={version} />
+            <InfoRow label="Vendor" value={profile?.vendor_name || "Not assigned"} />
+            <InfoRow label="Vendor ID" value={profile?.vendor_id || "--"} />
+            <InfoRow label="Device ID" value={profile?.device_id || "--"} />
             <InfoRow label="Support Email" value={supportEmail} />
             <InfoRow label="Support Phone" value={supportPhone} />
           </div>
@@ -1462,7 +1530,7 @@ function InfoRow({ label, value }: { label: string; value: string }) {
 function bridgeCall<T>(
   bridge: DesktopBridge,
   methodName: keyof DesktopBridge,
-  ...args: string[]
+  ...args: (string | boolean)[]
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const candidate = bridge[methodName];

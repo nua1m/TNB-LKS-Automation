@@ -454,6 +454,12 @@ class LksPanel(QWidget):
         )
 
     def start_processing(self) -> None:
+        from core.services.vendor_profile import require_feature
+        try:
+            require_feature("lks")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Vendor Setup", str(exc))
+            return
         data_path = self.file_edit.text().strip()
         if not data_path:
             QMessageBox.warning(self, "Input File Required", "Choose the Excel file you want to process first.")

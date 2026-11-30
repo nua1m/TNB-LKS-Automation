@@ -7,9 +7,11 @@ import sys
 import threading
 from datetime import date
 from pathlib import Path
+from uuid import uuid4
 
 from config import DEFAULT_TEMPLATE_PATH
-from core.services.history_service import list_history, record_run
+from core.services.history_service import list_history
+from core.services.vendor_profile import create_profile, load_profile, require_feature, record_vendor_run as record_run
 from core.services.lks_merge_service import merge_lks
 from core.services.pdf_export_service import export_lks_pdfs
 from core.services.payslip_service import (
@@ -206,6 +208,10 @@ class WebPdfWorker(QObject):
             return
         finally:
             pythoncom.CoUninitialize()
+        try:
+            record_run("pdf", self.source.name, result["output_dir"], app_version=VERSION)
+        except Exception as exc:
+            self.progress.emit(f"History could not be saved: {exc}")
         self.finished.emit(result)
 
 
@@ -240,11 +246,18 @@ class Bridge(QObject):
         self.queuedEvent.connect(self._dispatch_event)
 
     def _emit(self, payload: dict) -> None:
-        self.queuedEvent.emit(json.dumps(payload))
+        self.queuedEvent.emit(json.dumps({**payload, "eventId": uuid4().hex}))
 
     @Slot(str)
     def _dispatch_event(self, payload_json: str) -> None:
         self.eventEmitted.emit(payload_json)
+        # Keep the WebEngine fallback: channel signals can stall on some installs.
+        # Both deliveries carry the same ID so React handles the event only once.
+        self.window.view.page().runJavaScript(
+            "if (window.__tnbDispatchEvent) { "
+            f"window.__tnbDispatchEvent({json.dumps(payload_json)});"
+            " }"
+        )
 
     @staticmethod
     def _clean_log_message(message: str) -> str:
@@ -266,8 +279,16 @@ class Bridge(QObject):
 
     @Slot(result=str)
     def getInitialState(self) -> str:
+        profile = None
+        profile_error = ""
+        try:
+            profile = load_profile()
+        except ValueError as exc:
+            profile_error = str(exc)
         return json.dumps(
             {
+                "profile": profile,
+                "profileError": profile_error,
                 "version": VERSION,
                 "supportEmail": "syahmi@nuaim.my",
                 "supportPhone": "+60 18 2605 390",
@@ -282,12 +303,32 @@ class Bridge(QObject):
             }
         )
 
-    @Slot(result=str)
-    def getHistory(self) -> str:
+    @Slot(str, result=str)
+    def setupVendor(self, payload_json: str) -> str:
         try:
-            return json.dumps(list_history())
+            payload = json.loads(payload_json)
+            profile = create_profile(payload.get("vendorId", ""), payload.get("vendorName", ""), payload.get("features"))
+            return json.dumps({"profile": profile})
+        except Exception as exc:
+            return json.dumps({"error": str(exc)})
+
+    @Slot(bool, result=str)
+    def getHistory(self, legacy: bool = False) -> str:
+        try:
+            profile = load_profile()
+            if profile is None:
+                raise ValueError("Complete vendor setup first.")
+            return json.dumps(list_history(vendor_id="unassigned" if legacy else profile["vendor_id"]))
         except Exception as exc:
             return json.dumps({"error": str(exc), "runs": [], "total_runs": 0, "unique_sos": 0})
+
+    def _allow_feature(self, feature: str) -> bool:
+        try:
+            require_feature(feature)
+            return True
+        except ValueError as exc:
+            self._emit({"type": "runFailed", "module": feature, "message": str(exc)})
+            return False
 
     @Slot(str, result=str)
     def pickFile(self, kind: str) -> str:
@@ -409,6 +450,8 @@ class Bridge(QObject):
 
     @Slot(str)
     def startLks(self, payload_json: str) -> None:
+        if not self._allow_feature("lks"):
+            return
         if self.lks_thread is not None:
             self._emit({"type": "toast", "level": "error", "message": "LKS processing is already running."})
             return
@@ -489,6 +532,8 @@ class Bridge(QObject):
 
     @Slot(str)
     def startPayslip(self, payload_json: str) -> None:
+        if not self._allow_feature("payslip"):
+            return
         if self.payslip_thread is not None:
             self._emit({"type": "toast", "level": "error", "message": "Payslip generation is already running."})
             return
@@ -594,6 +639,8 @@ class Bridge(QObject):
 
     @Slot(str)
     def startMerge(self, payload_json: str) -> None:
+        if not self._allow_feature("merge"):
+            return
         if self.merge_thread is not None:
             self._emit({"type": "runFailed", "module": "merge", "message": "A merge is already running."})
             return
@@ -645,6 +692,8 @@ class Bridge(QObject):
 
     @Slot(str)
     def startPdf(self, payload_json: str) -> None:
+        if not self._allow_feature("pdf"):
+            return
         if self.pdf_thread is not None:
             self._emit({"type": "runFailed", "module": "pdf", "message": "PDF conversion is already running."})
             return

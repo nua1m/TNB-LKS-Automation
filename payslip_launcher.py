@@ -425,6 +425,12 @@ class PayslipPanel(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.last_output_dir)))
 
     def start_generation(self) -> None:
+        from core.services.vendor_profile import require_feature
+        try:
+            require_feature("payslip")
+        except ValueError as exc:
+            QMessageBox.warning(self, "Vendor Setup", str(exc))
+            return
         calc_path = Path(self.calc_edit.text().strip())
         master_path = Path(self.master_edit.text().strip())
         output_dir = Path(self.output_edit.text().strip()) if self.output_edit.text().strip() else DEFAULT_OUTPUT_DIR

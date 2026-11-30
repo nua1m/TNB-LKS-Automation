@@ -48,6 +48,9 @@ def _connect(path: Path) -> sqlite3.Connection:
         );
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
+    if "device_id" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
     return connection
 
 
@@ -58,12 +61,13 @@ def record_run(
     so_ids=(),
     *,
     vendor_id: str = "unassigned",
+    device_id: str = "",
     app_version: str = "",
     run_id: str | None = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict:
     """Record one completed run; repeated SOs do not add to usage."""
-    if operation not in {"lks", "merge", "payslip"}:
+    if operation not in {"lks", "merge", "payslip", "pdf"}:
         raise ValueError(f"Unsupported operation: {operation}")
     if not vendor_id.strip():
         raise ValueError("Vendor ID cannot be empty.")
@@ -75,9 +79,11 @@ def record_run(
     with closing(_connect(Path(db_path))) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         prior = connection.execute(
-            "SELECT processed_sos, billable_sos, repeated_sos FROM runs WHERE id = ?", (run_id,)
+            "SELECT processed_sos, billable_sos, repeated_sos, vendor_id, device_id FROM runs WHERE id = ?", (run_id,)
         ).fetchone()
         if prior:
+            if (prior[3], prior[4]) != (vendor_id, device_id):
+                raise ValueError("Run ID already belongs to another vendor or device.")
             return {"run_id": run_id, "processed_sos": prior[0], "billable_sos": prior[1], "repeated_sos": prior[2]}
 
         connection.execute(
@@ -101,11 +107,11 @@ def record_run(
         connection.execute(
             """INSERT INTO runs
                (id, created_at, vendor_id, operation, source_label, output_path,
-                processed_sos, billable_sos, repeated_sos, app_version)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                processed_sos, billable_sos, repeated_sos, app_version, device_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 run_id, datetime.now(timezone.utc).isoformat(), vendor_id, operation,
-                source_label, output_path, len(unique_sos), billable, existing, app_version,
+                source_label, output_path, len(unique_sos), billable, existing, app_version, device_id,
             ),
         )
         connection.executemany(
@@ -115,23 +121,27 @@ def record_run(
     return {"run_id": run_id, "processed_sos": len(unique_sos), "billable_sos": billable, "repeated_sos": existing}
 
 
-def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100) -> dict:
+def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id: str | None = None) -> dict:
     with closing(_connect(Path(db_path))) as connection:
+        where = " WHERE vendor_id = ?" if vendor_id is not None else ""
+        parameters = (vendor_id,) if vendor_id is not None else ()
         rows = connection.execute(
             """SELECT id, created_at, vendor_id, operation, source_label, output_path,
-                      processed_sos, billable_sos, repeated_sos, app_version
-               FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?""",
-            (limit,),
+                      processed_sos, billable_sos, repeated_sos, app_version, device_id
+               FROM runs""" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
+            (*parameters, limit),
         ).fetchall()
         totals = connection.execute(
-            "SELECT COUNT(*), COALESCE(SUM(billable_sos), 0) FROM runs"
+            "SELECT COUNT(*), COALESCE(SUM(billable_sos), 0) FROM runs" + where, parameters
         ).fetchone()
+        legacy_count = connection.execute("SELECT COUNT(*) FROM runs WHERE vendor_id = 'unassigned'").fetchone()[0]
     return {
         "total_runs": totals[0],
         "unique_sos": totals[1],
         "sync_status": "local_only",
+        "legacy_runs": legacy_count,
         "runs": [dict(zip((
             "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
-            "processed_sos", "billable_sos", "repeated_sos", "app_version",
+            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id",
         ), row)) for row in rows],
     }

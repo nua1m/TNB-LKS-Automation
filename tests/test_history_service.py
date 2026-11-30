@@ -40,6 +40,11 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertEqual(list_history(db_path=self.db_path)["unique_sos"], 2)
         self.assertEqual(list_history(db_path=self.db_path)["total_runs"], 4)
 
+    def test_run_id_cannot_reuse_another_vendors_record(self):
+        self.record("lks", ["100"], vendor_id="vendor-a", device_id="device-a", run_id="run-1")
+        with self.assertRaises(ValueError):
+            self.record("lks", ["100"], vendor_id="vendor-b", device_id="device-b", run_id="run-1")
+
     def test_raw_so_not_stored(self):
         self.record("lks", ["SECRET-SO-123"])
         with closing(sqlite3.connect(self.db_path)) as connection:
@@ -47,6 +52,28 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertEqual(len(row[0]), 64)
         self.assertNotIn("SECRET", row[0])
         self.assertNotIn(b"SECRET-SO-123", self.db_path.read_bytes())
+
+    def test_profiles_keep_legacy_and_vendor_history_separate(self):
+        self.record("lks", ["100"])
+        self.record("lks", ["100"], vendor_id="vendor-a", device_id="device-a")
+        self.record("pdf", vendor_id="vendor-b", device_id="device-b")
+        history = list_history(db_path=self.db_path, vendor_id="vendor-a")
+        self.assertEqual(history["total_runs"], 1)
+        self.assertEqual(history["legacy_runs"], 1)
+        self.assertEqual(history["runs"][0]["device_id"], "device-a")
+        legacy = list_history(db_path=self.db_path, vendor_id="unassigned")
+        self.assertEqual(legacy["total_runs"], 1)
+        self.assertEqual(legacy["runs"][0]["vendor_id"], "unassigned")
+
+    def test_migrates_old_database_without_reassigning_records(self):
+        self.record("lks", ["100"])
+        with closing(sqlite3.connect(self.db_path)) as connection, connection:
+            connection.execute("ALTER TABLE runs DROP COLUMN device_id")
+        history = list_history(db_path=self.db_path)
+        self.assertEqual(history["unique_sos"], 1)
+        self.assertEqual(history["runs"][0]["device_id"], "")
+        self.assertEqual(history["runs"][0]["vendor_id"], "unassigned")
+        self.assertEqual(self.record("lks", ["100"])["billable_sos"], 0)
 
     def test_failed_validation_leaves_no_run(self):
         with self.assertRaises(ValueError):

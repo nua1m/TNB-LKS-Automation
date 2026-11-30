@@ -32,7 +32,7 @@ The immediate product direction is internal operational use first: make the tool
 - export payslips as both `.xlsx` and `.pdf`
 - show local run history and count each new SO only once on this computer; repeated SOs are free
 
-The History tab records completed LKS, merge, and payslip runs in
+The History tab records completed LKS, merge, payslip, and PDF runs in
 `%LOCALAPPDATA%\TNB LKS Automation\history.sqlite3`, outside the app update folder.
 Only new SOs added by LKS generation count toward usage. Combining files and
 generating payslips do not add usage. History starts with the version that adds
@@ -40,6 +40,33 @@ this feature; earlier runs are not imported. This is a local estimate, not a
 billing system: another computer has separate history, and the local database
 can be modified or deleted. Vendor login, server sync, and payment lock are not
 implemented yet. Those require an authoritative backend before charging vendors.
+
+## Vendor Setup (Local Only)
+
+On first launch, the installer enters a stable vendor ID (for example `bs-global`),
+the company name, and enabled features. Use the same vendor ID on every laptop for
+that company. For BS Global, enable Payslip explicitly; it is off by default.
+The app generates a unique device ID. Disabled processing modules are hidden and
+their desktop Python actions reject runs. This is configuration, not authentication
+or tamper-proof licensing. The standalone legacy launchers also check the profile;
+use the main desktop app to complete setup first.
+
+The profile is stored at `%LOCALAPPDATA%\TNB LKS Automation\vendor_profile.json`.
+It survives application updates and is specific to the Windows user installation.
+Do not distribute this file or the history database with release ZIPs: copying the
+profile clones the device identity. First-run setup will not overwrite a profile.
+Contact the installer to correct a profile; do not delete it to change vendors.
+An invalid profile blocks processing without resetting existing data.
+
+New desktop history records include the vendor and device IDs. Existing records
+remain `unassigned`, accessible using the History tab's legacy-history checkbox.
+They are not silently transferred or included in the new vendor's totals. SOs from
+legacy history may therefore be counted again after setup. Deduplication is still
+local to this database, not across devices; these counts must not be billed yet.
+
+GitHub remains the public update source. No vendor data is sent to a server by
+this setup feature. Cloud activation, an outbox, sync, and payment rules are later
+milestones.
 
 ## Current Desktop Flow
 
