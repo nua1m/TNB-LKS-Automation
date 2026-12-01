@@ -44,6 +44,7 @@ type PdfResult = {
 };
 
 type HistoryData = {
+  pending_events?: number;
   legacy_runs?: number;
   total_runs: number;
   unique_sos: number;
@@ -58,6 +59,7 @@ type HistoryData = {
     processed_sos: number;
     billable_sos: number;
     repeated_sos: number;
+    delivery_state?: "pending" | "acknowledged" | "not_queued";
   }>;
 };
 
@@ -290,6 +292,7 @@ function App() {
   const [supportPhone, setSupportPhone] = useState("+60 18 2605 390");
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const [history, setHistory] = useState<HistoryData | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
 
   const [lks, setLks] = useState<LksState>({
     running: false,
@@ -414,7 +417,7 @@ function App() {
       .then((raw) => { if (!cancelled) setHistory(JSON.parse(raw) as HistoryData); })
       .catch((error) => { if (!cancelled) addToast("error", String(error)); });
     return () => { cancelled = true; };
-  }, [activeModule, bridge, profile, legacyHistory]);
+  }, [activeModule, bridge, profile, legacyHistory, historyRevision]);
 
   async function refreshHistory() {
     if (!bridge) return;
@@ -444,6 +447,7 @@ function App() {
   function handleBridgeEvent(rawPayload: string) {
     const payload = JSON.parse(rawPayload) as DesktopEvent & { eventId?: string };
     if (!acceptBridgeEvent(seenEventIds.current, payload.eventId)) return;
+    if (payload.type === "runCompleted") setHistoryRevision((current) => current + 1);
 
     if (payload.type === "toast") {
       addToast(payload.level || "info", payload.message);
@@ -1321,16 +1325,17 @@ function App() {
                 <CardHeader className="flex-row items-center justify-between space-y-0">
                   <div>
                     <CardTitle>Run History</CardTitle>
-                    <CardDescription>Stored on this computer. No server sync or payment lock yet.</CardDescription>
+                    <CardDescription>Not connected. Usage is stored locally; no data has been sent to a server.</CardDescription>
                   </div>
                   <Button variant="secondary" onClick={refreshHistory}>Refresh</Button>
                 </CardHeader>
                 <CardContent className="flex h-[calc(100%-100px)] min-h-0 flex-col gap-4">
                   {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); }} />Show legacy history (unassigned, not this vendor's usage)</label>}
                   {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-3 gap-3">
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Runs recorded</p><p className="text-2xl font-semibold">{history?.total_runs ?? "--"}</p></div>
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">New unique SOs</p><p className="text-2xl font-semibold">{history?.unique_sos ?? "--"}</p></div>
+                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Pending sync</p><p className="text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Job events, not SOs</p></div>
                   </div>
                   <p className="text-xs text-muted-foreground">{legacyHistory ? "Historical runs are preserved without changing their vendor. They are excluded from the new vendor totals." : "Vendor counts start at setup. Legacy SOs are not deduplicated against new runs. Counts are local, not verified billing totals across devices."}</p>
                   <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border">
@@ -1343,6 +1348,7 @@ function App() {
                             <p className="text-xs text-muted-foreground">{new Date(run.created_at).toLocaleString()} · Processed {run.processed_sos} · New {run.billable_sos} · Repeated {run.repeated_sos}</p>
                           </div>
                           <Button variant="secondary" disabled={!run.output_path} onClick={() => bridge?.openPath(run.output_path)}>Open</Button>
+                          <p className="col-span-2 text-xs text-muted-foreground">{run.delivery_state === "pending" ? "Pending sync - not connected" : run.delivery_state === "acknowledged" ? "Acknowledged by server" : "Local history only - not queued"}</p>
                         </div>
                       ))}
                     </div>

@@ -65,8 +65,36 @@ legacy history may therefore be counted again after setup. Deduplication is stil
 local to this database, not across devices; these counts must not be billed yet.
 
 GitHub remains the public update source. No vendor data is sent to a server by
-this setup feature. Cloud activation, an outbox, sync, and payment rules are later
-milestones.
+these features. Cloud activation, network sync, and payment rules are later milestones.
+
+## Local Usage Outbox
+
+New completed desktop runs with a vendor and device ID create one queued event.
+The history record, local SO deduplication, and event are committed together in
+one SQLite transaction. A write failure rolls all three back and is reported in
+the run log. The workbook itself is not part of that transaction: a crash after
+saving a workbook but before recording the run still requires reconciliation.
+
+History shows **Pending sync** (number of job events, not SOs) and **Not connected**.
+There is no background network process yet. Old history is not backfilled, and
+unassigned/device-less runs remain local-only. Replaying the same run ID does not
+create another event. Reprocessing an SO in a new run creates an event but does
+not add to the local new-SO total. Merge, Payslip and PDF events add no SO usage.
+
+The queued payload excludes filenames, file paths, raw SO identifiers, workbooks
+and images. SO fingerprints are explicitly marked `installation-hmac-sha256-v1`:
+they are per-installation, cannot yet deduplicate across laptops, and are not an
+authoritative billing total. A shared vendor fingerprint/identity migration must
+be designed before connecting this queue to billable server usage.
+
+The queue API retains pending events on errors and marks them acknowledged only
+when supplied a server receipt. These functions are for future sync integration;
+the UI does not fake acknowledgements or offer a clear-queue button. Acknowledged
+events are retained for audit. SQLite transactions protect a queue write against
+process crashes, but do not replace disk backups or the future server ledger.
+
+The standalone `Run Payslip Generator.bat` launcher has been removed. Use the
+Payslip tab in the main app when the installed vendor profile enables it.
 
 ## Current Desktop Flow
 

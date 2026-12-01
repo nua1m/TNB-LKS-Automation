@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -21,9 +22,19 @@ DEFAULT_DB_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / 
 def _connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path, timeout=30)
+    try:
+        _initialize_schema(connection)
+    except Exception:
+        connection.close()
+        raise
+    return connection
+
+
+def _initialize_schema(connection: sqlite3.Connection) -> None:
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(
         """
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -46,12 +57,23 @@ def _connect(path: Path) -> sqlite3.Connection:
             first_run_id TEXT NOT NULL REFERENCES runs(id),
             PRIMARY KEY (vendor_id, so_fingerprint)
         );
+        CREATE TABLE IF NOT EXISTS usage_outbox (
+            event_id TEXT PRIMARY KEY REFERENCES runs(id),
+            payload_json TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'acknowledged')),
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_attempt_at TEXT,
+            last_error TEXT,
+            acknowledged_at TEXT,
+            receipt_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS outbox_state ON usage_outbox(state);
         """
     )
     columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
     if "device_id" not in columns:
         connection.execute("ALTER TABLE runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
-    return connection
+    connection.commit()
 
 
 def record_run(
@@ -104,13 +126,14 @@ def record_run(
             for fingerprint in fingerprints
         )
         billable = len(unique_sos) - existing
+        created_at = datetime.now(timezone.utc).isoformat()
         connection.execute(
             """INSERT INTO runs
                (id, created_at, vendor_id, operation, source_label, output_path,
                 processed_sos, billable_sos, repeated_sos, app_version, device_id)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                run_id, datetime.now(timezone.utc).isoformat(), vendor_id, operation,
+                run_id, created_at, vendor_id, operation,
                 source_label, output_path, len(unique_sos), billable, existing, app_version, device_id,
             ),
         )
@@ -118,6 +141,21 @@ def record_run(
             "INSERT OR IGNORE INTO seen_sos (vendor_id, so_fingerprint, first_run_id) VALUES (?, ?, ?)",
             ((vendor_id, fingerprint, run_id) for fingerprint in fingerprints),
         )
+        if vendor_id != "unassigned" and device_id:
+            # History, deduplication and the outbox commit together. Do not queue
+            # old records or send source filenames, paths, or raw SO identifiers.
+            payload = {
+                "schema_version": 1, "event_id": run_id, "vendor_id": vendor_id,
+                "device_id": device_id, "completed_at": created_at, "operation": operation,
+                "app_version": app_version, "processed_sos": len(unique_sos),
+                "local_new_sos": billable, "local_repeated_sos": existing,
+                "so_fingerprints": sorted(fingerprints),
+                "fingerprint_scheme": "installation-hmac-sha256-v1",
+            }
+            connection.execute(
+                "INSERT INTO usage_outbox (event_id, payload_json) VALUES (?, ?)",
+                (run_id, json.dumps(payload, sort_keys=True, separators=(",", ":"))),
+            )
     return {"run_id": run_id, "processed_sos": len(unique_sos), "billable_sos": billable, "repeated_sos": existing}
 
 
@@ -127,7 +165,8 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
         parameters = (vendor_id,) if vendor_id is not None else ()
         rows = connection.execute(
             """SELECT id, created_at, vendor_id, operation, source_label, output_path,
-                      processed_sos, billable_sos, repeated_sos, app_version, device_id
+                      processed_sos, billable_sos, repeated_sos, app_version, device_id,
+                      COALESCE((SELECT state FROM usage_outbox WHERE event_id = runs.id), 'not_queued')
                FROM runs""" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (*parameters, limit),
         ).fetchall()
@@ -135,13 +174,18 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
             "SELECT COUNT(*), COALESCE(SUM(billable_sos), 0) FROM runs" + where, parameters
         ).fetchone()
         legacy_count = connection.execute("SELECT COUNT(*) FROM runs WHERE vendor_id = 'unassigned'").fetchone()[0]
+        pending = connection.execute(
+            "SELECT COUNT(*) FROM usage_outbox JOIN runs ON runs.id = usage_outbox.event_id"
+            + where + (" AND" if where else " WHERE") + " usage_outbox.state = 'pending'", parameters
+        ).fetchone()[0]
     return {
         "total_runs": totals[0],
         "unique_sos": totals[1],
-        "sync_status": "local_only",
+        "sync_status": "not_connected",
+        "pending_events": pending,
         "legacy_runs": legacy_count,
         "runs": [dict(zip((
             "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
-            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id",
+            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state",
         ), row)) for row in rows],
     }

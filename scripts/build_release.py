@@ -18,7 +18,6 @@ INCLUDE_FILES = [
     "README.md",
     "requirements.txt",
     "Run LKS Automation.bat",
-    "Run Payslip Generator.bat",
     "launcher.py",
     "modern_shell.py",
     "payslip_launcher.py",

@@ -15,6 +15,10 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertEqual({name for name in names if name.startswith("docs/")}, allowed_docs)
         self.assertNotIn("docs/Auto-Payslip/LKS Sample.xlsm", names)
         self.assertNotIn("docs/SYSTEM_REFERENCE.md", names)
+        self.assertNotIn("Run Payslip Generator.bat", names)
+        self.assertIn("core/services/usage_outbox.py", names)
+        self.assertNotIn("vendor_profile.json", names)
+        self.assertNotIn("history.sqlite3", names)
 
         html = (build_release.PROJECT_ROOT / "web_ui/index.html").read_text(encoding="utf-8")
         expected_assets = {
