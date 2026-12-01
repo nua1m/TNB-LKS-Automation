@@ -39,7 +39,7 @@ class UsageOutboxTests(unittest.TestCase):
         self.assertEqual(self.pending()[0], event)
         history = list_history(db_path=self.path, vendor_id="vendor-a")
         self.assertEqual(history["pending_events"], 1)
-        self.assertEqual(history["sync_status"], "not_connected")
+        self.assertNotIn("sync_status", history)  # Connection state has a separate service.
         self.assertEqual(history["runs"][0]["delivery_state"], "pending")
 
     def test_retry_does_not_duplicate_event_or_usage(self):

@@ -45,10 +45,10 @@ type PdfResult = {
 
 type HistoryData = {
   pending_events?: number;
+  review_events?: number;
   legacy_runs?: number;
   total_runs: number;
   unique_sos: number;
-  sync_status?: string;
   error?: string;
   runs: Array<{
     id: string;
@@ -59,8 +59,25 @@ type HistoryData = {
     processed_sos: number;
     billable_sos: number;
     repeated_sos: number;
-    delivery_state?: "pending" | "acknowledged" | "not_queued";
+    delivery_state?: "pending" | "acknowledged" | "not_queued" | "review";
+    review_reason?: string | null;
   }>;
+};
+
+type SyncStatus = {
+  busy: boolean;
+  access?: { enforced: boolean; allowed: boolean; state: string; message: string;
+    days_remaining: number; expires_at: number | null; features: Record<FeatureKey, boolean> } | null;
+  connection: {
+    activated: boolean;
+    state: string;
+    message: string;
+    last_success_at: string | null;
+    next_attempt_at: string | null;
+    token_expires_at: string | null;
+    vendor_status: string | null;
+  };
+  background: { enabled: boolean; state: string; message: string };
 };
 
 type PayslipRunResult = Extract<
@@ -69,6 +86,7 @@ type PayslipRunResult = Extract<
 >["result"];
 
 type DesktopEvent =
+  | { type: "syncChanged"; status: SyncStatus; error?: string; notify?: boolean; action?: string }
   | { type: "toast"; level?: "info" | "success" | "error"; message: string }
   | { type: "log"; module: ModuleKey; message: string }
   | { type: "runStarted"; module: ModuleKey }
@@ -146,6 +164,11 @@ type DesktopBridge = {
   };
   getInitialState: (callback: (value: string) => void) => void;
   getHistory: (legacy: boolean, callback: (value: string) => void) => void;
+  getSyncStatus: (callback: (value: string) => void) => void;
+  activateDevice: (payload: string) => void;
+  syncUsageNow: () => void;
+  setBackgroundSync: (enabled: boolean) => void;
+  copyDeviceId: () => void;
   setupVendor: (payload: string, callback: (value: string) => void) => void;
   pickFile: (kind: string, callback: (value: string) => void) => void;
   pickLksFiles: (callback: (value: string) => void) => void;
@@ -293,6 +316,11 @@ function App() {
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const [history, setHistory] = useState<HistoryData | null>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncError, setSyncError] = useState("");
+  const [activationOpen, setActivationOpen] = useState(false);
+  const [activationCode, setActivationCode] = useState("");
+  const [laptopLabel, setLaptopLabel] = useState("Office laptop");
 
   const [lks, setLks] = useState<LksState>({
     running: false,
@@ -423,9 +451,35 @@ function App() {
     if (!bridge) return;
     try {
       setHistory(JSON.parse(await bridgeCall<string>(bridge, "getHistory", legacyHistory)) as HistoryData);
+      setSyncStatus(JSON.parse(await bridgeCall<string>(bridge, "getSyncStatus")) as SyncStatus);
     } catch (error) {
       addToast("error", String(error));
     }
+  }
+
+  useEffect(() => {
+    if (!bridge || !profile) return;
+    let cancelled = false;
+    const refresh = async () => {
+      try {
+        const result = JSON.parse(await bridgeCall<string>(bridge, "getSyncStatus")) as SyncStatus;
+        if (!cancelled) setSyncStatus(result);
+        if (activeModule === "history") {
+          const data = JSON.parse(await bridgeCall<string>(bridge, "getHistory", legacyHistory)) as HistoryData;
+          if (!cancelled) setHistory(data);
+        }
+      } catch { /* Background status polling must not create repeated notification popups. */ }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, (activeModule === "history" || infoOpen || activationOpen) ? 10000 : 60000);
+    return () => { cancelled = true; if (timer) window.clearInterval(timer); };
+  }, [bridge, profile, activeModule, legacyHistory, infoOpen, activationOpen]);
+
+  function activateLaptop() {
+    if (!bridge || syncStatus?.busy || !activationCode.trim()) return;
+    setSyncError("");
+    bridge.activateDevice(JSON.stringify({ code: activationCode.trim(), label: laptopLabel.trim() }));
+    setActivationCode("");
   }
 
   async function saveVendorProfile() {
@@ -448,6 +502,18 @@ function App() {
     const payload = JSON.parse(rawPayload) as DesktopEvent & { eventId?: string };
     if (!acceptBridgeEvent(seenEventIds.current, payload.eventId)) return;
     if (payload.type === "runCompleted") setHistoryRevision((current) => current + 1);
+
+    if (payload.type === "syncChanged") {
+      setSyncStatus(payload.status);
+      if (!payload.status.busy) {
+        setSyncError(payload.error || "");
+        setHistoryRevision((current) => current + 1);
+        if (payload.action === "activate" && !payload.error && payload.status.connection.activated) setActivationOpen(false);
+        if (payload.notify) addToast(payload.error ? "error" : "info", payload.error ||
+          (payload.action === "background" ? payload.status.background.message : payload.status.connection.message));
+      }
+      return;
+    }
 
     if (payload.type === "toast") {
       addToast(payload.level || "info", payload.message);
@@ -830,6 +896,8 @@ function App() {
   }
 
   const activeMeta = moduleMeta[activeModule];
+  const access = syncStatus?.access;
+  const accessBlocked = (feature: FeatureKey) => Boolean(access?.enforced && (!access.allowed || !access.features[feature]));
   const lksSummaryMetrics = useMemo(
     () => buildMetricItems(lksSummarySchema, lks.summary),
     [lks.summary],
@@ -850,7 +918,8 @@ function App() {
           <Separator className="my-4" />
 
           <nav className="space-y-2">
-            {Object.entries(moduleMeta).filter(([key]) => profile && (key === "history" || profile.features[key as FeatureKey])).map(([key, value]) => (
+            {Object.entries(moduleMeta).filter(([key]) => profile && (key === "history" || (profile.features[key as FeatureKey]
+              && !(access?.enforced && access.allowed && !access.features[key as FeatureKey])))).map(([key, value]) => (
               <button
                 key={key}
                 type="button"
@@ -897,6 +966,14 @@ function App() {
             </div>
           </header>
 
+          {access?.enforced && activeModule !== "history" && (
+            <div className={cn("mb-3 flex shrink-0 items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs",
+              access.allowed && access.days_remaining > 2 ? "border-border text-muted-foreground" : "border-amber-400 text-foreground")}>
+              <span>{accessBlocked(activeModule as FeatureKey) && access.allowed ? "This module is not enabled for your vendor." : access.message}</span>
+              <Button variant="secondary" onClick={() => setActiveModule("history")}>Usage &amp; sync</Button>
+            </div>
+          )}
+
           <div className="min-h-0 flex-1 overflow-hidden">
             {!profile ? <p className="text-sm text-muted-foreground">Complete installation setup to continue.</p> : activeModule === "lks" ? (
               <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(420px,0.95fr)_minmax(480px,1.05fr)]">
@@ -916,7 +993,7 @@ function App() {
                         </div>
                       </Field>
                       <div className="flex flex-wrap gap-3">
-                        <Button onClick={startLksRun} disabled={lks.running}>
+                        <Button onClick={startLksRun} disabled={lks.running || accessBlocked("lks")}>
                           Run LKS Automation
                         </Button>
                       </div>
@@ -1099,7 +1176,7 @@ function App() {
                       </Field>
 
                       <div className="grid grid-cols-1 gap-3 pt-2 md:grid-cols-2">
-                        <Button onClick={startPayslipRun} disabled={payslip.running}>
+                        <Button onClick={startPayslipRun} disabled={payslip.running || accessBlocked("payslip")}>
                           Generate Payslips
                         </Button>
                         <Button
@@ -1214,7 +1291,7 @@ function App() {
                         </div>
                       </Field>
                       <div className="flex flex-wrap gap-3 pt-2">
-                        <Button onClick={startMergeRun} disabled={merge.running}>Combine LKS</Button>
+                        <Button onClick={startMergeRun} disabled={merge.running || accessBlocked("merge")}>Combine LKS</Button>
                         <Button variant="secondary" disabled={merge.running || merge.paths.length === 0} onClick={() => bridge?.openPath(merge.outputDir)}>
                           Open Output Folder
                         </Button>
@@ -1280,7 +1357,7 @@ function App() {
                         </div>
                       </Field>
                       <div className="flex flex-wrap gap-2.5">
-                        <Button onClick={startPdfRun} disabled={pdf.running}>Convert to PDF</Button>
+                        <Button onClick={startPdfRun} disabled={pdf.running || accessBlocked("pdf")}>Convert to PDF</Button>
                         <Button variant="secondary" disabled={!pdf.result || pdf.running} onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open Output Folder</Button>
                       </div>
                       <p className="text-xs text-muted-foreground">The original workbook is opened read-only. PDFs are saved beside it in a PDF Exports folder.</p>
@@ -1321,21 +1398,47 @@ function App() {
                 </Card>
               </div>
             ) : (
-              <Card className="h-full min-h-0 overflow-hidden">
+              <Card className="flex h-full min-h-0 flex-col overflow-hidden">
                 <CardHeader className="flex-row items-center justify-between space-y-0">
                   <div>
                     <CardTitle>Run History</CardTitle>
-                    <CardDescription>Not connected. Usage is stored locally; no data has been sent to a server.</CardDescription>
+                    <CardDescription>Local history and observation-only usage sync. Workbooks and images stay on this laptop.</CardDescription>
                   </div>
                   <Button variant="secondary" onClick={refreshHistory}>Refresh</Button>
                 </CardHeader>
-                <CardContent className="flex h-[calc(100%-100px)] min-h-0 flex-col gap-4">
+                <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+                  <div className="shrink-0 rounded-xl border border-border bg-muted/20 p-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium">{syncStatus?.busy ? "Connection task running..." : syncStatus?.connection.activated ? "Usage connection" : "Connect this laptop"}</p>
+                        <p className="mt-1 text-xs text-muted-foreground" role="status">{syncStatus?.connection.message || "Checking connection settings..."}</p>
+                        {access && <p className={cn("mt-1 text-xs", access.enforced && !access.allowed ? "text-destructive" : "text-muted-foreground")}>{access.message}</p>}
+                        {syncError && <p className="mt-1 text-xs text-destructive" role="alert">{syncError}</p>}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="secondary" disabled={!bridge || syncStatus?.busy} onClick={() => { setSyncError(""); setActivationOpen(true); }}>{syncStatus?.connection.activated ? "Reactivate" : "Activate laptop"}</Button>
+                        <Button disabled={!syncStatus?.connection.activated || syncStatus.busy} onClick={() => bridge?.syncUsageNow()}>Sync now</Button>
+                      </div>
+                    </div>
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-3">
+                      <div className="min-w-0 flex-1 text-xs text-muted-foreground">
+                        <p>{syncStatus?.background.message || "Background task not enabled."}</p>
+                        {syncStatus?.connection.last_success_at && <p className="mt-1">Last successful sync: {new Date(syncStatus.connection.last_success_at).toLocaleString()}</p>}
+                        {syncStatus?.connection.next_attempt_at && <p className="mt-1">Retry no earlier than: {new Date(syncStatus.connection.next_attempt_at).toLocaleString()}</p>}
+                        {syncStatus?.connection.vendor_status === "suspended" && <p className="mt-1">Server account is suspended. Backlog sync remains allowed, but offline access will not renew.</p>}
+                      </div>
+                      <Button variant="secondary" disabled={syncStatus?.busy || (!syncStatus?.background.enabled && !syncStatus?.connection.activated)}
+                        onClick={() => bridge?.setBackgroundSync(!syncStatus?.background.enabled)}>
+                        {syncStatus?.background.enabled ? "Disable background sync" : syncStatus?.background.state === "repair_needed" ? "Repair background sync" : "Enable background sync"}
+                      </Button>
+                    </div>
+                  </div>
                   {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); }} />Show legacy history (unassigned, not this vendor's usage)</label>}
                   {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
                   <div className="grid grid-cols-3 gap-3">
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Runs recorded</p><p className="text-2xl font-semibold">{history?.total_runs ?? "--"}</p></div>
                     <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">New unique SOs</p><p className="text-2xl font-semibold">{history?.unique_sos ?? "--"}</p></div>
-                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Pending sync</p><p className="text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Job events, not SOs</p></div>
+                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Pending sync</p><p className="text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Job events, not SOs{history?.review_events ? ` / ${history.review_events} need review` : ""}</p></div>
                   </div>
                   <p className="text-xs text-muted-foreground">{legacyHistory ? "Historical runs are preserved without changing their vendor. They are excluded from the new vendor totals." : "Vendor counts start at setup. Legacy SOs are not deduplicated against new runs. Counts are local, not verified billing totals across devices."}</p>
                   <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border">
@@ -1348,7 +1451,7 @@ function App() {
                             <p className="text-xs text-muted-foreground">{new Date(run.created_at).toLocaleString()} · Processed {run.processed_sos} · New {run.billable_sos} · Repeated {run.repeated_sos}</p>
                           </div>
                           <Button variant="secondary" disabled={!run.output_path} onClick={() => bridge?.openPath(run.output_path)}>Open</Button>
-                          <p className="col-span-2 text-xs text-muted-foreground">{run.delivery_state === "pending" ? "Pending sync - not connected" : run.delivery_state === "acknowledged" ? "Acknowledged by server" : "Local history only - not queued"}</p>
+                          <p className={cn("col-span-2 text-xs", run.delivery_state === "review" ? "text-destructive" : "text-muted-foreground")}>{run.delivery_state === "pending" ? "Queued for sync" : run.delivery_state === "acknowledged" ? "Acknowledged by server - not billed" : run.delivery_state === "review" ? `Needs review: ${run.review_reason || "Contact support. Event preserved locally."}` : "Local history only - not queued"}</p>
                         </div>
                       ))}
                     </div>
@@ -1377,6 +1480,27 @@ function App() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={activationOpen} onOpenChange={(open) => { setActivationOpen(open); if (!open) setActivationCode(""); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Activate this laptop</DialogTitle>
+            <DialogDescription>In the admin dashboard, open {profile?.vendor_name || "your vendor"}, then issue an activation code for this device ID.</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-3">
+            <Field label="Vendor ID"><Input readOnly value={profile?.vendor_id || ""} /></Field>
+            <Field label="Device ID"><div className="flex gap-2"><Input readOnly value={profile?.device_id || ""} /><Button variant="secondary" onClick={() => bridge?.copyDeviceId()}>Copy</Button></div></Field>
+            <Field label="Laptop label"><Input value={laptopLabel} onChange={(event) => setLaptopLabel(event.target.value)} maxLength={100} /></Field>
+            <Field label="One-time activation code"><Input type="password" autoComplete="off" value={activationCode} onChange={(event) => setActivationCode(event.target.value)} maxLength={100} /></Field>
+            <p className="text-xs text-muted-foreground">Activation sends queued job metadata and protected SO fingerprints to lks-api.nuaim.my. No files, images, filenames or raw SO numbers are uploaded. Existing profile and history are preserved. Licensed builds require a successful sync at least every seven days. No billing is enabled.</p>
+            {syncError && <p role="alert" className="text-sm text-destructive">{syncError}</p>}
+          </div>
+          <DialogFooter className="gap-2">
+            <Button variant="secondary" onClick={() => setActivationOpen(false)}>Close</Button>
+            <Button disabled={!activationCode.trim() || !laptopLabel.trim() || syncStatus?.busy} onClick={activateLaptop}>{syncStatus?.busy ? "Connecting..." : "Activate and sync"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
         <DialogContent>
           <DialogHeader>
@@ -1395,6 +1519,7 @@ function App() {
             <InfoRow label="Support Phone" value={supportPhone} />
           </div>
           <DialogFooter className="gap-2 pt-2">
+            {profile && <Button variant="secondary" onClick={() => { setInfoOpen(false); setActiveModule("history"); }}>Usage connection</Button>}
             <Button variant="secondary" onClick={() => bridge?.checkUpdates(activeModule)}>
               Check Updates
             </Button>

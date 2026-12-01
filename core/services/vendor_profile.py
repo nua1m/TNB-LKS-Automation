@@ -63,7 +63,7 @@ def create_profile(vendor_id: str, vendor_name: str, features: dict, path: Path 
     return profile
 
 
-def require_feature(feature: str, path: Path = PROFILE_PATH) -> dict:
+def _local_feature(feature: str, path: Path = PROFILE_PATH) -> dict:
     profile = load_profile(path)
     if profile is None:
         raise ValueError("Complete vendor setup in the main desktop app first.")
@@ -72,9 +72,22 @@ def require_feature(feature: str, path: Path = PROFILE_PATH) -> dict:
     return profile
 
 
+def require_feature(feature: str, path: Path = PROFILE_PATH) -> dict:
+    from core.services.offline_permit import OfflinePermit
+    from core.services.sync_storage import SyncPaths
+
+    profile = _local_feature(feature, path)
+    OfflinePermit(SyncPaths(path.parent)).require(feature, profile)
+    return profile
+
+
 def record_vendor_run(operation: str, source_label: str, output_path: str, so_ids=(), **kwargs) -> dict:
     from core.services.history_service import record_run
 
-    profile = require_feature(operation)
+    # A permit is checked before work starts, never after completion. Expiry during
+    # a run must not discard its history or outbox event.
+    profile = load_profile()
+    if profile is None:
+        raise ValueError("Vendor profile is missing. Completed work needs history reconciliation.")
     return record_run(operation, source_label, output_path, so_ids,
                       vendor_id=profile["vendor_id"], device_id=profile["device_id"], **kwargs)

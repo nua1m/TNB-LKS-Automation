@@ -307,6 +307,13 @@ def run_process(
 
 
 def main():
+    from core.services.vendor_profile import require_feature
+
+    try:
+        require_feature("lks")
+    except ValueError as exc:
+        print(str(exc))
+        sys.exit(1)
     if len(sys.argv) < 2:
         print("Usage: python main.py <data.xlsx> [template.xlsx]")
         sys.exit(1)

@@ -73,6 +73,9 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
     if "device_id" not in columns:
         connection.execute("ALTER TABLE runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+    outbox_columns = {row[1] for row in connection.execute("PRAGMA table_info(usage_outbox)")}
+    if "review_reason" not in outbox_columns:
+        connection.execute("ALTER TABLE usage_outbox ADD COLUMN review_reason TEXT")
     connection.commit()
 
 
@@ -166,7 +169,9 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
         rows = connection.execute(
             """SELECT id, created_at, vendor_id, operation, source_label, output_path,
                       processed_sos, billable_sos, repeated_sos, app_version, device_id,
-                      COALESCE((SELECT state FROM usage_outbox WHERE event_id = runs.id), 'not_queued')
+                      COALESCE((SELECT CASE WHEN review_reason IS NOT NULL THEN 'review' ELSE state END
+                                FROM usage_outbox WHERE event_id = runs.id), 'not_queued'),
+                      (SELECT review_reason FROM usage_outbox WHERE event_id = runs.id)
                FROM runs""" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (*parameters, limit),
         ).fetchall()
@@ -178,14 +183,19 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
             "SELECT COUNT(*) FROM usage_outbox JOIN runs ON runs.id = usage_outbox.event_id"
             + where + (" AND" if where else " WHERE") + " usage_outbox.state = 'pending'", parameters
         ).fetchone()[0]
+        review = connection.execute(
+            "SELECT COUNT(*) FROM usage_outbox JOIN runs ON runs.id = usage_outbox.event_id"
+            + where + (" AND" if where else " WHERE") + " usage_outbox.state = 'pending' AND review_reason IS NOT NULL",
+            parameters,
+        ).fetchone()[0]
     return {
         "total_runs": totals[0],
         "unique_sos": totals[1],
-        "sync_status": "not_connected",
         "pending_events": pending,
+        "review_events": review,
         "legacy_runs": legacy_count,
         "runs": [dict(zip((
             "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
-            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state",
+            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state", "review_reason",
         ), row)) for row in rows],
     }

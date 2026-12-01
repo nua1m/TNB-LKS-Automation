@@ -38,8 +38,8 @@ Only new SOs added by LKS generation count toward usage. Combining files and
 generating payslips do not add usage. History starts with the version that adds
 this feature; earlier runs are not imported. This is a local estimate, not a
 billing system: another computer has separate history, and the local database
-can be modified or deleted. Vendor login, server sync, and payment lock are not
-implemented yet. Those require an authoritative backend before charging vendors.
+can be modified or deleted. Optional device activation and observation-only server
+sync are implemented. Payment locking and authoritative billing are not enabled.
 
 ## Vendor Setup (Local Only)
 
@@ -64,8 +64,9 @@ They are not silently transferred or included in the new vendor's totals. SOs fr
 legacy history may therefore be counted again after setup. Deduplication is still
 local to this database, not across devices; these counts must not be billed yet.
 
-GitHub remains the public update source. No vendor data is sent to a server by
-these features. Cloud activation, network sync, and payment rules are later milestones.
+GitHub remains the public update source. Local vendor setup does not send usage.
+Explicit activation connects this installation to the control-plane server and
+allows queued usage metadata to sync. It does not replace local feature settings.
 
 ## Local Usage Outbox
 
@@ -75,8 +76,8 @@ one SQLite transaction. A write failure rolls all three back and is reported in
 the run log. The workbook itself is not part of that transaction: a crash after
 saving a workbook but before recording the run still requires reconciliation.
 
-History shows **Pending sync** (number of job events, not SOs) and **Not connected**.
-There is no background network process yet. Old history is not backfilled, and
+History shows **Pending sync** (number of job events, not SOs), connection status,
+and events held for review. Old history is not backfilled, and
 unassigned/device-less runs remain local-only. Replaying the same run ID does not
 create another event. Reprocessing an SO in a new run creates an event but does
 not add to the local new-SO total. Merge, Payslip and PDF events add no SO usage.
@@ -88,13 +89,170 @@ authoritative billing total. A shared vendor fingerprint/identity migration must
 be designed before connecting this queue to billable server usage.
 
 The queue API retains pending events on errors and marks them acknowledged only
-when supplied a server receipt. These functions are for future sync integration;
-the UI does not fake acknowledgements or offer a clear-queue button. Acknowledged
+after validating a matching server receipt. The UI does not fake acknowledgements
+or offer a clear-queue button. Acknowledged
 events are retained for audit. SQLite transactions protect a queue write against
 process crashes, but do not replace disk backups or the future server ledger.
 
 The standalone `Run Payslip Generator.bat` launcher has been removed. Use the
 Payslip tab in the main app when the installed vendor profile enables it.
+
+## Device Activation And Background Sync
+
+This milestone connects the local desktop app to `https://lks-api.nuaim.my`.
+Excel processing, images, workbooks and file paths remain local. The server receives
+vendor/device IDs, the laptop label, job IDs, completion times, operation/version,
+counts and installation-scoped SO fingerprints. Raw SO numbers are not uploaded.
+Fingerprints are still pseudonymous usage data, not anonymous data.
+
+### Activate An Installed Laptop
+
+1. Launch the main BAT file under the Windows account that will use the app.
+2. Open **History & Usage**, then **Activate laptop**. Copy the device ID.
+3. In `https://lks-admin.nuaim.my`, select the matching vendor (for example
+   `bs-global`) and issue a one-time activation code for that device ID.
+4. Enter a useful laptop label and the code in the desktop dialog, then choose
+   **Activate and sync**. This also sends already-queued jobs for that identity.
+5. Verify the device and received jobs in the admin dashboard. A server receipt
+   means received, not billed. Repeated delivery of the same event is idempotent:
+   it does not create another server job.
+6. Optionally choose **Enable background sync**. This registers a Windows Task
+   Scheduler task for the current user, without administrator privileges or a
+   saved Windows password. If policy blocks it, manual/app-open sync still works.
+
+Activation codes expire after one hour and work once. Device credentials currently
+expire after 90 days; issue another code to reactivate the same device. A lost
+activation response can consume the code: request a new code, not a new device ID.
+Never paste codes, credentials or passwords into logs or support screenshots.
+
+While the app is open, an activated installation tries syncing at startup, after
+completed runs and every five minutes. The optional scheduled worker also tries
+every five minutes and at sign-in, even with the app closed. The user must remain
+signed in and the laptop must be awake; it is not a system service and does not
+wake the computer. The UI reports **registered**, not proof that Windows ran it.
+Check the task's Last Run Time/Last Run Result and the app's last successful sync.
+If the installation folder moves, reopen the app and repair background sync.
+Choose **Disable background sync** before uninstalling or removing the folder.
+
+### Offline Behaviour And Recovery
+
+- Network/TLS failures preserve jobs and apply persisted exponential retry delays.
+  Manual sync also respects the delay and server `Retry-After` responses.
+- HTTP 401/403 pauses delivery until reactivation/support. HTTP 409/422 holds the
+  affected job for review without deleting it or blocking unrelated jobs.
+- Server suspension still permits backlog sync, but prevents permit renewal.
+  Licensed builds stop new processing when the existing permit expires. Enforcement
+  is enabled in the current local pilot, but has not been released to other laptops.
+- No direct network requests occur before activation. Sync never uses GitHub as
+  a usage database, follows redirects with credentials, or disables TLS verification.
+  Environment proxies, netrc and custom CA overrides are deliberately not inherited.
+  Networks requiring those settings are not supported yet; sync on an approved
+  network later rather than bypassing corporate controls.
+- Keep the local database and profile. Do not delete/recreate them to fix a sync
+  problem: this changes identity or loses deduplication/history. A corrupt state
+  file, conflicting event or inaccessible Windows credential needs support review.
+
+All state lives under `%LOCALAPPDATA%\TNB LKS Automation`, outside release updates:
+
+| File | Purpose |
+| --- | --- |
+| `vendor_profile.json` | Stable vendor/device identity and local feature settings |
+| `history.sqlite3` | History, local SO deduplication, immutable outbox and receipts |
+| `device_credential.dpapi` | Credential encrypted with current-user Windows DPAPI |
+| `usage_sync.json` | Non-secret status and persisted retry schedule |
+| `usage_sync_task.json` | Opt-in background task settings and installation path |
+| `usage_sync.lock` | OS-released lock preventing concurrent senders |
+| `offline_permit.dpapi` | Signed permit and protected last-seen clock record |
+
+DPAPI binds the saved credential to the Windows account; it is not protection
+against malicious code running as that same user. Do not clone these files to
+another vendor or distribute them in release ZIPs. Maintain protected backups
+of the history/profile; the server does not back up local Excel workbooks.
+
+### Installer Acceptance Checks
+
+- Activate a test laptop for the correct vendor and confirm the admin device ID.
+- Complete one small LKS run; confirm one received job and expected SO counts.
+- Reprocess those SOs; local new SOs should be zero. There are still no charges.
+- Disconnect the network, run another job, and confirm it remains queued.
+- Enable background sync, close the app, reconnect to an approved network while
+  still signed in, and wait through the displayed retry time plus a task interval.
+  Confirm receipt in the admin dashboard without reopening the desktop app.
+- Restart/sign in, verify the scheduled task runs, then test disabling it.
+- Test revocation/reactivation and a failed send on a test vendor before rollout.
+
+Automated tests cover protected storage, strict payload/receipt validation,
+retry/replay, isolation, quarantine, and mocked task registration. Real Task
+Scheduler execution and the live backend handshake still require the acceptance
+checks above. BS Global's operator has confirmed live usage delivery, repeated-run
+deduplication and app-closed offline backlog delivery. The operator also confirmed
+successful live seven-day permit renewal and offline processing with enforcement
+enabled. Post-run delivery and vendor rollout still need their pilot checks.
+Do not charge vendors from these counts yet.
+
+## Seven-Day Offline Access (Local Pilot)
+
+`core/services/permit_policy.py` now has `ENFORCE_OFFLINE_PERMIT = True` for the
+operator-approved local pilot. The `lks-2026-12` public key is pinned, and the
+operator confirmed successful live renewal. Before enabling the policy, the saved
+permit's signature, device/vendor identity, expiry and all four enabled modules
+were verified locally without modifying that permit or contacting the server.
+Restart the desktop app to load the new policy. This has not been released through
+the updater to other laptops. Activate each receiving laptop and verify it can obtain
+a permit before distributing an enforced release.
+
+The server signs a seven-day permit with Ed25519. The desktop contains only pinned
+public keys; the private signing key must be generated and kept on the VPS. A key
+downloaded alongside a permit is never trusted automatically. The permit covers
+vendor ID, device ID, allowed features, issuance/expiry, issuer, audience and a
+fresh renewal nonce. Changing the expiry or copying it to another device fails
+verification. Permits are saved using current-user Windows DPAPI.
+
+After uploading usage and validating every receipt, the client checks that its
+vendor/device queue is empty, including jobs held for review. Only then does it
+request `/v1/device/permit`. The server authenticates the device, checks vendor
+status and ownership of the supplied receipt, and signs current feature settings.
+The client checks the queue again after the response, so work completed during
+renewal is not silently skipped. A failed request does not extend the old permit.
+Large backlogs may need several batches; manual Sync does not override retry delays.
+
+In an enforced build:
+
+- Missing, invalid or expired permits block new LKS, Combine, PDF and Payslip jobs.
+- The desktop Python start actions and legacy launchers check access, not just UI
+  buttons. Already-running work completes and records usage even after expiry.
+- Existing files, output buttons, history, activation and sync remain available.
+- Effective modules are the intersection of local setup and the signed server
+  flags. A server flag cannot enable a locally disabled module without installer
+  configuration. Revoked flags apply at the next successful renewal.
+- Suspension/non-payment stops renewal; an existing permit may remain usable for
+  up to seven days. There is no payment gateway or automatic invoice detection;
+  the administrator must suspend/re-enable the vendor explicitly for now.
+- A protected last-seen timestamp detects obvious clock rollback. Correct Windows
+  time and successfully renew to recover. This is basic rollback detection, not a
+  trusted hardware clock or protection against local administrators editing code.
+
+The server cannot independently prove there are no hidden/deleted local jobs. Queue
+drain enforcement is in the official client, with server-side receipt ownership
+checks. Public Python source, modified clients and old app builds can bypass local
+licensing; old releases do not gain enforcement retroactively. No billing should
+rely on these permits or installation-scoped SO hashes alone.
+
+### Coordinated Rollout
+
+1. Review/push/deploy the new backend endpoint without enabling desktop enforcement.
+2. Follow the backend's `docs/deployment.md` signing-key steps. Keep the private key
+   on the VPS and back it up securely. Only the public key output is safe to share.
+3. Pin that public key and key ID in `permit_policy.py`, still with enforcement off.
+4. Sync BS Global and verify a genuine signed permit arrives. Test all modules,
+   app-closed renewal and suspension/recovery on a test vendor.
+5. Enable `ENFORCE_OFFLINE_PERMIT` in a coordinated desktop release. Test first
+   activation and expiry before installing for vendors. Never shorten production
+   permits or change the production server clock for an expiry test.
+
+Keep old public verification keys during a planned rotation until their last
+permit expires. A compromised signing key requires a new trusted desktop release
+and recovery plan. Never ship private keys, test signing keys or user state in ZIPs.
 
 ## Current Desktop Flow
 

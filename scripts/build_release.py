@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import runpy
 import zipfile
 from pathlib import Path
 
@@ -20,6 +21,7 @@ INCLUDE_FILES = [
     "Run LKS Automation.bat",
     "launcher.py",
     "modern_shell.py",
+    "sync_agent.py",
     "payslip_launcher.py",
     "main.py",
     "config.py",
@@ -47,6 +49,9 @@ def get_version() -> str:
 
 
 def iter_release_files() -> list[Path]:
+    policy = runpy.run_path(str(PROJECT_ROOT / "core/services/permit_policy.py"))
+    if policy["ENFORCE_OFFLINE_PERMIT"] and not policy["TRUSTED_PUBLIC_KEYS"]:
+        raise ValueError("Refusing to package enforced offline access without a pinned public key")
     files: list[Path] = []
 
     for relative_name in INCLUDE_FILES:

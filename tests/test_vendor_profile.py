@@ -1,12 +1,17 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.services.vendor_profile import create_profile, load_profile, require_feature
 
 
 class VendorProfileTests(unittest.TestCase):
     def setUp(self):
+        # These tests cover local setup. Real permit enforcement has its own suite.
+        permit_gate = patch("core.services.offline_permit.OfflinePermit.require")
+        permit_gate.start()
+        self.addCleanup(permit_gate.stop)
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name) / "vendor_profile.json"
         self.features = dict(lks=True, merge=True, pdf=True, payslip=False)

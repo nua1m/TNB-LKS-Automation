@@ -12,6 +12,10 @@ from uuid import uuid4
 from config import DEFAULT_TEMPLATE_PATH
 from core.services.history_service import list_history
 from core.services.vendor_profile import create_profile, load_profile, require_feature, record_vendor_run as record_run
+from core.services.usage_sync import UsageSync
+from core.services.offline_permit import OfflinePermit
+from core.services.sync_storage import SyncError, SyncPaths
+from core.services.sync_scheduler import background_status, configure_background
 from core.services.lks_merge_service import merge_lks
 from core.services.pdf_export_service import export_lks_pdfs
 from core.services.payslip_service import (
@@ -27,7 +31,7 @@ from ui_theme import apply_app_palette
 from updater import APP_DIR, get_latest_release, should_update
 
 try:
-    from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
+    from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Signal, Slot
     from PySide6.QtGui import QAction, QDesktopServices
     from PySide6.QtWebChannel import QWebChannel
     from PySide6.QtWebEngineCore import QWebEngineSettings
@@ -243,6 +247,8 @@ class Bridge(QObject):
         self.pdf_worker: WebPdfWorker | None = None
         self.update_thread: QThread | None = None
         self.update_worker: WebUpdateWorker | None = None
+        self.sync_busy = False
+        self.sync_enabled = False
         self.queuedEvent.connect(self._dispatch_event)
 
     def _emit(self, payload: dict) -> None:
@@ -258,6 +264,8 @@ class Bridge(QObject):
             f"window.__tnbDispatchEvent({json.dumps(payload_json)});"
             " }"
         )
+        if self.sync_enabled and json.loads(payload_json).get("type") == "runCompleted":
+            self.syncSilently()
 
     @staticmethod
     def _clean_log_message(message: str) -> str:
@@ -321,6 +329,87 @@ class Bridge(QObject):
             return json.dumps(list_history(vendor_id="unassigned" if legacy else profile["vendor_id"]))
         except Exception as exc:
             return json.dumps({"error": str(exc), "runs": [], "total_runs": 0, "unique_sos": 0})
+
+    @Slot(result=str)
+    def getSyncStatus(self) -> str:
+        access = None
+        try:
+            profile = load_profile()
+            if profile:
+                access = OfflinePermit().status(profile)
+        except ValueError:
+            pass
+        return json.dumps({"connection": UsageSync().public_status(), "background": background_status(),
+                           "busy": self.sync_busy, "access": access})
+
+    def _start_sync_action(self, action: str, payload=None, *, notify=True):
+        if self.sync_busy:
+            if notify:
+                self._emit({"type": "toast", "level": "info", "message": "A connection task is already running."})
+            return
+        self.sync_busy = True
+        self._emit({"type": "syncChanged", "status": json.loads(self.getSyncStatus())})
+
+        def perform():
+            error = ""
+            try:
+                client = UsageSync()
+                if action == "activate":
+                    client.activate(payload.get("code"), payload.get("label"))
+                    client.run_once()
+                elif action == "background":
+                    configure_background(payload)
+                else:
+                    client.run_once()
+            except SyncError as exc:
+                error = str(exc)
+            except Exception:
+                error = "The connection task could not finish. Local history is preserved. Contact support if this repeats."
+            finally:
+                self.sync_busy = False
+                try:
+                    self._emit({"type": "syncChanged", "status": json.loads(self.getSyncStatus()),
+                                "error": error, "notify": notify, "action": action})
+                except RuntimeError:
+                    # Closing the UI may destroy its QObject; scheduled retries are independent.
+                    pass
+
+        # A daemon worker cannot prevent closing the app. A lost receipt is safe to retry.
+        threading.Thread(target=perform, name="autolks-usage-sync", daemon=True).start()
+
+    @Slot(str)
+    def activateDevice(self, payload_json: str):
+        try:
+            payload = json.loads(payload_json)
+            if not isinstance(payload, dict) or set(payload) != {"code", "label"}:
+                raise ValueError("Invalid activation input")
+        except (ValueError, TypeError):
+            self._emit({"type": "toast", "level": "error", "message": "Enter an activation code and laptop label."})
+            return
+        self._start_sync_action("activate", payload)
+
+    @Slot()
+    def syncUsageNow(self):
+        self._start_sync_action("sync")
+
+    @Slot(bool)
+    def setBackgroundSync(self, enabled: bool):
+        self._start_sync_action("background", enabled)
+
+    @Slot()
+    def copyDeviceId(self):
+        try:
+            profile = load_profile()
+            if profile:
+                QApplication.clipboard().setText(profile["device_id"])
+                self._emit({"type": "toast", "level": "success", "message": "Device ID copied."})
+        except Exception:
+            self._emit({"type": "toast", "level": "error", "message": "Could not copy the device ID."})
+
+    @Slot()
+    def syncSilently(self):
+        if self.sync_enabled and not self.sync_busy and SyncPaths().credential.exists():
+            self._start_sync_action("sync", notify=False)
 
     def _allow_feature(self, feature: str) -> bool:
         try:
@@ -750,6 +839,11 @@ class ModernShellWindow(QMainWindow):
         self.view.page().setWebChannel(self.channel)
         self.view.setUrl(QUrl.fromLocalFile(str(INDEX_FILE.resolve())))
         self.setCentralWidget(self.view)
+        self.bridge.sync_enabled = True
+        self.sync_timer = QTimer(self)
+        self.sync_timer.timeout.connect(self.bridge.syncSilently)
+        self.sync_timer.start(5 * 60 * 1000)
+        QTimer.singleShot(2000, self.bridge.syncSilently)
 
         refresh_action = QAction("Reload UI", self)
         refresh_action.triggered.connect(self.view.reload)
