@@ -187,8 +187,15 @@ Scheduler execution and the live backend handshake still require the acceptance
 checks above. BS Global's operator has confirmed live usage delivery, repeated-run
 deduplication and app-closed offline backlog delivery. The operator also confirmed
 successful live seven-day permit renewal and offline processing with enforcement
-enabled. Post-run delivery and vendor rollout still need their pilot checks.
-Do not charge vendors from these counts yet.
+enabled and confirmed post-run delivery in the admin dashboard.
+
+On 2026-12-02, the isolated suspension pilot verified a suspended server status,
+acknowledgement of a synthetic zero-SO event, HTTP 403 on direct permit renewal,
+and an unchanged, still-valid existing permit. The operator then confirmed a real
+test run appeared in admin while suspended and renewal succeeded after the test
+vendor was reactivated. Expiry blocking remains covered by automated tests, not
+by changing a production clock. The teammate laptop activation, vendor rollout,
+and backup/restore checks remain outstanding. Do not bill from these counts yet.
 
 ## Seven-Day Offline Access (Local Pilot)
 
