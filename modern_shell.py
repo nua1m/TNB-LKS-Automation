@@ -83,6 +83,7 @@ class WebLksWorker(QObject):
                 usage = record_run(
                     "lks", self.data_path.name, result["output_path"],
                     result.get("processed_so_ids", []), app_version=VERSION,
+                    summary=result.get("summary"),
                 )
                 result["usage"] = usage
                 self.log_message.emit(
@@ -157,6 +158,10 @@ class WebPayslipWorker(QObject):
             record_run(
                 "payslip", ", ".join(path.name for path in self.lks_paths) or self.calc_path.name,
                 str(result.output_dir), app_version=VERSION,
+                summary={"Excel payslips": result.generated_xlsx_count,
+                         "PDF payslips": result.generated_pdf_count,
+                         "CLAIM SOs": result.claim_summary.counted_rows if result.claim_summary else 0,
+                         "Warnings": len(result.warnings), "PDF failures": len(result.pdf_failures)},
             )
         except Exception as exc:
             self.log_message.emit(f"History could not be saved: {exc}")
@@ -191,6 +196,11 @@ class WebMergeWorker(QObject):
             record_run(
                 "merge", f"{self.previous.name}, {self.new.name}",
                 str(self.output_dir), app_version=VERSION,
+                summary={"Unique SOs": result["unique_sos"],
+                         "Duplicates skipped": result["duplicates_skipped"],
+                         "TRAS combined": result["tras_count"],
+                         "Files created": len(result["paths"]),
+                         "Source backups": len(result["backup_paths"])},
             )
         except Exception as exc:
             self.progress.emit(f"History could not be saved: {exc}")
@@ -220,7 +230,10 @@ class WebPdfWorker(QObject):
         finally:
             pythoncom.CoUninitialize()
         try:
-            record_run("pdf", self.source.name, result["output_dir"], app_version=VERSION)
+            record_run("pdf", self.source.name, result["output_dir"], app_version=VERSION,
+                summary={"Summary dates": result["summary_dates"], "CLAIM SOs": result["claim_sos"],
+                         "ATTACHMENT SOs": result["attachment_sos"],
+                         "ATTACHMENT PDFs": len(result["attachment_paths"])})
         except Exception as exc:
             self.progress.emit(f"History could not be saved: {exc}")
         self.finished.emit(result)
@@ -322,13 +335,16 @@ class Bridge(QObject):
         except Exception as exc:
             return json.dumps({"error": str(exc)})
 
-    @Slot(bool, result=str)
-    def getHistory(self, legacy: bool = False) -> str:
+    @Slot(bool, str, result=str)
+    def getHistory(self, legacy: bool = False, month: str = "") -> str:
         try:
             profile = load_profile()
             if profile is None:
                 raise ValueError("Complete vendor setup first.")
-            return json.dumps(list_history(vendor_id="unassigned" if legacy else profile["vendor_id"]))
+            kwargs = {"vendor_id": "unassigned" if legacy else profile["vendor_id"]}
+            if month:
+                kwargs["month"] = month
+            return json.dumps(list_history(**kwargs))
         except Exception as exc:
             return json.dumps({"error": str(exc), "runs": [], "total_runs": 0, "unique_sos": 0})
 
@@ -344,12 +360,12 @@ class Bridge(QObject):
         return json.dumps({"connection": UsageSync().public_status(), "background": background_status(),
                            "busy": self.sync_busy, "access": access})
 
-    @Slot(str, bool, bool)
-    def requestSnapshot(self, request_id: str, include_history: bool, legacy: bool):
+    @Slot(str, bool, bool, str)
+    def requestSnapshot(self, request_id: str, include_history: bool, legacy: bool, month: str):
         # SQLite and protected-permit I/O must not block painting or window input.
         # Coalesce requests to the newest view rather than spawning a thread per click.
         with self._snapshot_lock:
-            self._snapshot_request = (request_id, include_history, legacy)
+            self._snapshot_request = (request_id, include_history, legacy, month)
             if self._snapshot_busy:
                 return
             self._snapshot_busy = True
@@ -362,12 +378,12 @@ class Bridge(QObject):
                     if request is None:
                         self._snapshot_busy = False
                         return
-                request_id, include_history, legacy = request
+                request_id, include_history, legacy, month = request
                 try:
                     self._emit({
                         "type": "snapshotLoaded", "requestId": request_id,
                         "status": json.loads(self.getSyncStatus()),
-                        "history": json.loads(self.getHistory(legacy)) if include_history else None,
+                        "history": json.loads(self.getHistory(legacy, month)) if include_history else None,
                     })
                 except RuntimeError:
                     # The window can close while this daemon finishes reading.

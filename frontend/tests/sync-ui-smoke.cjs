@@ -32,7 +32,8 @@ async function main() {
         background: { enabled: false, state: "disabled", message: "Off. Sync runs only while the app is open." } };
       const history = { total_runs: 30, unique_sos: 1234, pending_events: 2, review_events: 1, legacy_runs: 1,
         runs: Array.from({ length: 30 }, (_, i) => ({ id: String(i), source_label: `Synthetic input ${i}.xls`, operation: "lks",
-          created_at: "2026-12-01T01:00:00Z", processed_sos: 100, billable_sos: 90, repeated_sos: 10,
+          created_at: i < 15 ? "2026-12-01T01:00:00Z" : "2026-11-30T01:00:00Z", processed_sos: 100, billable_sos: 90, repeated_sos: 10,
+          summary: i === 0 ? { "Processed SOs": 100, "Duplicate SOs skipped": 3, "Rows needing review": 2 } : null,
           output_path: "", delivery_state: i === 0 ? "review" : "acknowledged", review_reason: "Synthetic conflict. Contact support." })) };
       let eventHandler;
       let counter = 0;
@@ -58,9 +59,15 @@ async function main() {
         uiReady: () => { window.__uiReady = true; },
         eventEmitted: { connect: handler => { eventHandler = handler; }, disconnect: () => {} },
         getInitialState: callback => callback(JSON.stringify({ profile, defaults: {}, version: "test" })),
-        requestSnapshot: (requestId, includeHistory) => {
+        requestSnapshot: (requestId, includeHistory, _, month) => {
           ++window.__snapshotReads;
-          window.__emitDesktop({ type: "snapshotLoaded", requestId, status, history: includeHistory ? history : null });
+          const runs = month ? history.runs.filter(run => {
+            const date = new Date(run.created_at);
+            return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}` === month;
+          }) : history.runs;
+          window.__emitDesktop({ type: "snapshotLoaded", requestId, status, history: includeHistory ? {
+            ...history, runs, total_runs: runs.length, unique_sos: runs.length * 90,
+          } : null });
         },
         activateDevice: raw => {
           const input = JSON.parse(raw);
@@ -87,17 +94,36 @@ async function main() {
     await page.setViewportSize({ width: 1180, height: 720 });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => window.__uiReady === true);
-    for (const title of ["Create LKS", "Payslip Generator", "Combine LKS", "PDF Conversion"]) {
+    for (const title of ["Create LKS", "Create Payslips", "Combine LKS", "Export PDFs"]) {
       await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: title, exact: true }).click();
+      assert.equal(await page.getByRole("region", { name: "Run log" }).count(), 0, `${title}: technical log starts collapsed`);
       if (title === "Create LKS") {
-        assert.equal(await page.getByRole("region", { name: "Run log" }).count(), 0, "Technical log starts collapsed");
         assert.equal(await page.getByText("Run numbers").count(), 0, "Empty results do not show technical counters");
-        await page.getByRole("button", { name: "Run log" }).click();
       }
+      await page.getByRole("button", { name: "Run log" }).click();
       const log = await page.getByRole("region", { name: "Run log" }).boundingBox();
       assert.ok(log && log.height > 50 && log.y + log.height <= 720, `${title}: log fits minimum window`);
       await page.screenshot({ path: path.join(artifacts, `${title.split(' ')[0].toLowerCase()}-1180.png`) });
     }
+    await page.evaluate(() => window.__emitDesktop({ type: "runCompleted", module: "pdf", result: {
+      output_dir: "C:\\Synthetic\\PDF Exports", summary_path: "C:\\Synthetic\\Summary.pdf",
+      claim_path: "C:\\Synthetic\\Claim.pdf", attachment_paths: ["C:\\Synthetic\\Att.pdf"],
+      summary_dates: 3, claim_sos: 90, attachment_sos: 90,
+    } }));
+    await page.getByText("PDFs ready", { exact: true }).waitFor();
+    await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: "Combine LKS" }).click();
+    await page.evaluate(() => window.__emitDesktop({ type: "runCompleted", module: "merge", result: {
+      paths: ["C:\\Synthetic\\Combined.xlsm"], backupPaths: ["C:\\Synthetic\\Backup.xlsm"],
+      uniqueSos: 90, duplicatesSkipped: 2, trasCount: 1,
+    } }));
+    await page.getByText("Combined LKS ready").waitFor();
+    await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: "Create Payslips" }).click();
+    await page.evaluate(() => window.__emitDesktop({ type: "runCompleted", module: "payslip", result: {
+      outputDir: "C:\\Synthetic\\Payslips", generatedXlsxCount: 4, generatedPdfCount: 4,
+      warnings: [], pdfFailures: [], claimSummary: null,
+    } }));
+    await page.getByText("Payslips ready", { exact: true }).waitFor();
+    assert.ok(await page.getByRole("button", { name: "Open payslip folder" }).last().isEnabled());
     await page.getByRole("button", { name: "Create LKS", exact: true }).first().click();
     await page.keyboard.press("Control+o");
     assert.equal(await page.evaluate(() => window.__pickedKind), "lksInput", "Ctrl+O opens the current module's picker");
@@ -148,7 +174,8 @@ async function main() {
     await page.getByRole("dialog").waitFor();
     await page.keyboard.press("Escape");
     await page.getByText("LKS workbook generated.", { exact: true }).first().waitFor({ state: "hidden" });
-    await page.getByRole("button", { name: "History & Usage" }).click();
+    await page.getByRole("button", { name: "Account", exact: true }).click();
+    await page.getByText("Connection & access").waitFor();
     await page.getByRole("button", { name: "Activate laptop", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await dialog.locator('input[type="password"]').fill("synthetic_test_activation_code_1234567890123456");
@@ -167,21 +194,56 @@ async function main() {
     for (const [width, height] of [[1180, 720], [1440, 900]]) {
       await page.setViewportSize({ width, height });
       const button = await page.getByRole("button", { name: "Disable background sync" }).boundingBox();
-      assert.ok(button && button.y + button.height < height, "Sync controls fit the viewport");
-      const historyRow = page.getByText("LKS · Synthetic input 0.xls", { exact: true });
+      assert.ok(button && button.y + button.height < height, "Account controls fit the viewport");
+      await page.screenshot({ path: path.join(artifacts, `account-${width}.png`) });
+    }
+    await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: "Activity" }).click();
+    assert.equal(await page.getByRole("button", { name: "Sync now" }).count(), 0, "Activity contains no connection controls");
+    assert.equal(await page.getByRole("button", { name: "Activity month" }).textContent(),
+      await page.evaluate(() => new Date().toLocaleDateString("en-MY", { month: "long", year: "numeric" })));
+    await page.getByRole("button", { name: "Activity month" }).click();
+    const monthPicker = page.getByRole("group", { name: "Choose month" });
+    await monthPicker.waitFor();
+    const pickerBox = await monthPicker.boundingBox();
+    assert.ok(pickerBox && pickerBox.height < 320, "Month picker has a bounded height");
+    await page.screenshot({ path: path.join(artifacts, "activity-month-picker.png") });
+    await monthPicker.getByRole("button", { name: "Previous year" }).click();
+    await monthPicker.getByRole("button", { name: "Jan 2025" }).waitFor();
+    await monthPicker.getByRole("button", { name: "Next year" }).click();
+    await monthPicker.getByRole("button", { name: "Dec 2026" }).click();
+    await monthPicker.waitFor({ state: "hidden" });
+    for (const [width, height] of [[1180, 720], [1440, 900]]) {
+      await page.setViewportSize({ width, height });
+      const historyRow = page.getByRole("button", { name: "View summary for Synthetic input 0.xls" });
+      await historyRow.waitFor({ state: "visible" });
       assert.ok(await historyRow.isVisible(), "First history row is visible");
+      assert.equal(await page.getByRole("region", { name: "Run log" }).count(), 0);
       const layout = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight }));
       assert.ok(layout.width <= width && layout.height <= height, "No page overflow");
       await page.screenshot({ path: path.join(artifacts, `history-${width}.png`) });
     }
+    assert.ok(await page.getByRole("region", { name: /1 Dec 2026/ }).isVisible());
+    assert.equal(await page.getByRole("region", { name: /30 Nov 2026/ }).count(), 0);
+    await page.getByRole("button", { name: "View summary for Synthetic input 0.xls" }).click();
+    await page.getByText("Duplicate SOs").waitFor();
+    await page.getByRole("button", { name: "View summary for Synthetic input 1.xls" }).click();
+    await page.getByText("A full summary was not saved for this older run.", { exact: false }).waitFor();
+    await page.getByRole("combobox", { name: "Activity type" }).selectOption("payslip");
+    await page.getByText("No runs match this action.").waitFor();
+    await page.getByRole("combobox", { name: "Activity type" }).selectOption("all");
+    await page.getByRole("button", { name: "View summary for Synthetic input 0.xls" }).waitFor();
+    await page.getByRole("button", { name: "Activity month" }).click();
+    await page.getByRole("group", { name: "Choose month" }).getByRole("button", { name: "Nov 2026" }).click();
+    await page.getByRole("region", { name: /30 Nov 2026/ }).waitFor();
+    assert.equal(await page.getByRole("region", { name: /1 Dec 2026/ }).count(), 0);
     await page.evaluate(() => window.__setAccess(true));
-    assert.equal(await page.getByRole("button", { name: "Payslip Generator" }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Create Payslips" }).count(), 0);
     await page.getByRole("button", { name: "Create LKS", exact: true }).first().click();
     await page.getByText("Offline access: 1 day remaining.", { exact: true }).waitFor();
     await page.evaluate(() => window.__setAccess(false));
     await page.getByText("Offline access expired. Sync to renew.", { exact: true }).waitFor();
     assert.ok(await page.getByRole("main").getByRole("button", { name: "Create LKS", exact: true }).isDisabled());
-    await page.getByRole("button", { name: "Usage & sync" }).click();
+    await page.getByRole("button", { name: "Open account" }).click();
     assert.ok(await page.getByRole("button", { name: "Sync now", exact: true }).isEnabled());
     await page.screenshot({ path: path.join(artifacts, "expired-access.png") });
     assert.deepEqual(errors, []);

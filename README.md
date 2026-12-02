@@ -142,7 +142,8 @@ Choose **Disable background sync** before uninstalling or removing the folder.
   affected job for review without deleting it or blocking unrelated jobs.
 - Server suspension still permits backlog sync, but prevents permit renewal.
   Licensed builds stop new processing when the existing permit expires. Enforcement
-  is enabled in the current local pilot, but has not been released to other laptops.
+  is enabled in current releases. Receiving laptops need activation and a valid
+  offline permit before processing can start.
 - No direct network requests occur before activation. Sync never uses GitHub as
   a usage database, follows redirects with credentials, or disables TLS verification.
   Environment proxies, netrc and custom CA overrides are deliberately not inherited.
@@ -200,13 +201,12 @@ and backup/restore checks remain outstanding. Do not bill from these counts yet.
 ## Seven-Day Offline Access (Local Pilot)
 
 `core/services/permit_policy.py` now has `ENFORCE_OFFLINE_PERMIT = True` for the
-operator-approved local pilot. The `lks-2026-12` public key is pinned, and the
+operator-approved rollout. The `lks-2026-12` public key is pinned, and the
 operator confirmed successful live renewal. Before enabling the policy, the saved
 permit's signature, device/vendor identity, expiry and all four enabled modules
 were verified locally without modifying that permit or contacting the server.
-Restart the desktop app to load the new policy. This has not been released through
-the updater to other laptops. Activate each receiving laptop and verify it can obtain
-a permit before distributing an enforced release.
+Restart the desktop app to load the new policy. Activate each receiving laptop
+and verify it can obtain a permit before installing an enforced release.
 
 The server signs a seven-day permit with Ed25519. The desktop contains only pinned
 public keys; the private signing key must be generated and kept on the VPS. A key

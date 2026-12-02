@@ -25,9 +25,10 @@ import { cn } from "@/lib/utils";
 import { acceptBridgeEvent } from "@/lib/bridge-events";
 import { createLogBatch } from "@/lib/log-batch";
 import { RunLog } from "@/components/run-log";
+import { MonthPicker } from "@/components/month-picker";
 
-type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history";
-type FeatureKey = Exclude<ModuleKey, "history">;
+type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history" | "account";
+type FeatureKey = Exclude<ModuleKey, "history" | "account">;
 type VendorProfile = {
   vendor_id: string;
   vendor_name: string;
@@ -61,6 +62,7 @@ type HistoryData = {
     processed_sos: number;
     billable_sos: number;
     repeated_sos: number;
+    summary?: Record<string, string | number> | null;
     delivery_state?: "pending" | "acknowledged" | "not_queued" | "review";
     review_reason?: string | null;
   }>;
@@ -168,7 +170,7 @@ type DesktopBridge = {
   };
   getInitialState: (callback: (value: string) => void) => void;
   uiReady: () => void;
-  requestSnapshot: (requestId: string, includeHistory: boolean, legacy: boolean) => void;
+  requestSnapshot: (requestId: string, includeHistory: boolean, legacy: boolean, month: string) => void;
   activateDevice: (payload: string) => void;
   syncUsageNow: () => void;
   setBackgroundSync: (enabled: boolean) => void;
@@ -263,24 +265,28 @@ const moduleMeta: Record<
   },
   payslip: {
     label: "Payroll",
-    title: "Payslip Generator",
-    description:
-      "Generate salary workbooks and PDF payslips from the calculation workbook or from selected LKS CLAIM files.",
+    title: "Create Payslips",
+    description: "Create monthly payslips for your workers.",
   },
   merge: {
     label: "Workbooks",
     title: "Combine LKS",
-    description: "Merge completed LKS files and carry any balance into a separate file.",
+    description: "Bring a previous balance and a new LKS together.",
   },
   pdf: {
     label: "Exports",
-    title: "PDF Conversion",
-    description: "Export a reviewed LKS workbook to SUMMARY + KPI, CLAIM, and four-page ATTACHMENT PDFs.",
+    title: "Export PDFs",
+    description: "Turn your reviewed LKS into upload-ready PDF files.",
   },
   history: {
     label: "Records",
-    title: "History & Usage",
-    description: "Local run history. An SO is counted once on this computer, even if processed again.",
+    title: "Activity",
+    description: "Find past runs and open their results.",
+  },
+  account: {
+    label: "Settings",
+    title: "Account",
+    description: "Manage this laptop's connection and access.",
   },
 };
 
@@ -313,6 +319,11 @@ function App() {
   const [vendorName, setVendorName] = useState("");
   const [features, setFeatures] = useState<Record<FeatureKey, boolean>>({ lks: true, merge: true, pdf: true, payslip: false });
   const [legacyHistory, setLegacyHistory] = useState(false);
+  const [activityType, setActivityType] = useState("all");
+  const [activityMonth, setActivityMonth] = useState(() => {
+    const today = new Date();
+    return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+  });
   const [bridge, setBridge] = useState<DesktopBridge | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleKey>("lks");
   const [infoOpen, setInfoOpen] = useState(false);
@@ -323,6 +334,7 @@ function App() {
   const [supportPhone, setSupportPhone] = useState("+60 18 2605 390");
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const [history, setHistory] = useState<HistoryData | null>(null);
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncError, setSyncError] = useState("");
@@ -342,6 +354,9 @@ function App() {
   });
   const [lksLogOpen, setLksLogOpen] = useState(false);
   const [lksNumbersOpen, setLksNumbersOpen] = useState(false);
+  const [payslipLogOpen, setPayslipLogOpen] = useState(false);
+  const [mergeLogOpen, setMergeLogOpen] = useState(false);
+  const [pdfLogOpen, setPdfLogOpen] = useState(false);
 
   const [payslip, setPayslip] = useState<PayslipState>({
     running: false,
@@ -422,7 +437,7 @@ function App() {
               setProfile(initial.profile);
               setProfileError(initial.profileError || "");
               setSetupReady(true);
-              if (initial.profile && !initial.profile.features.lks) setActiveModule("history");
+              if (initial.profile && !initial.profile.features.lks) setActiveModule("account");
               setVersion(initial.version || "0.0.0");
               setSupportEmail(initial.supportEmail || "syahmi@nuaim.my");
               setSupportPhone(initial.supportPhone || "+60 18 2605 390");
@@ -450,7 +465,8 @@ function App() {
   }, []);
 
   function refreshHistory() {
-    bridge?.requestSnapshot(String(++snapshotRequest.current), activeModule === "history", legacyHistory);
+    bridge?.requestSnapshot(String(++snapshotRequest.current), activeModule === "history" || activeModule === "account",
+      legacyHistory, activeModule === "history" ? activityMonth : "");
   }
 
   useEffect(() => {
@@ -464,15 +480,15 @@ function App() {
 
   useEffect(() => {
     if (!bridge || !profile) return;
-    const selection = `${profile.vendor_id}:${legacyHistory}`;
+    const selection = `${profile.vendor_id}:${legacyHistory}:${activeModule === "history" ? activityMonth : ""}`;
     if (snapshotSelection.current !== selection) {
       snapshotSelection.current = selection;
       setHistory(null);
     }
     refreshHistory();
-    const timer = window.setInterval(refreshHistory, activeModule === "history" ? 10000 : 60000);
+    const timer = window.setInterval(refreshHistory, activeModule === "history" || activeModule === "account" ? 10000 : 60000);
     return () => { window.clearInterval(timer); ++snapshotRequest.current; };
-  }, [bridge, profile, activeModule, legacyHistory, historyRevision]);
+  }, [bridge, profile, activeModule, legacyHistory, activityMonth, historyRevision]);
 
   function deliverLogs(events: Array<Extract<DesktopEvent, { type: "log" }>>) {
     const append = (lines: string[], placeholder: string, messages: string[]) => {
@@ -481,7 +497,7 @@ function App() {
       return next;
     };
     const groups = { lks: [] as string[], payslip: [] as string[], merge: [] as string[], pdf: [] as string[] };
-    for (const event of events) if (event.module !== "history") groups[event.module].push(event.message);
+    for (const event of events) if (event.module !== "history" && event.module !== "account") groups[event.module].push(event.message);
     if (groups.lks.length) setLks(current => ({ ...current, logLines: append(current.logLines, "No run started yet.", groups.lks) }));
     if (groups.payslip.length) setPayslip(current => ({ ...current, logLines: append(current.logLines, "No generation started yet.", groups.payslip) }));
     if (groups.merge.length) setMerge(current => ({ ...current, logLines: append(current.logLines, "No merge started yet.", groups.merge) }));
@@ -503,7 +519,7 @@ function App() {
       const result = JSON.parse(await bridgeCall<string>(bridge, "setupVendor", JSON.stringify({ vendorId, vendorName, features })));
       if (result.error) throw new Error(result.error);
       setProfile(result.profile as VendorProfile);
-      setActiveModule(result.profile.features.lks ? "lks" : "history");
+      setActiveModule(result.profile.features.lks ? "lks" : "account");
     } catch (error) {
       setSetupError(String(error));
     } finally {
@@ -675,6 +691,7 @@ function App() {
     }
 
     if (payload.type === "runFailed" && payload.module === "payslip") {
+      setPayslipLogOpen(true);
       setPayslip((current) => ({
         ...current,
         running: false,
@@ -688,6 +705,7 @@ function App() {
     }
 
     if (payload.type === "runFailed" && payload.module === "merge") {
+      setMergeLogOpen(true);
       setMerge((current) => ({
         ...current,
         running: false,
@@ -698,6 +716,7 @@ function App() {
     }
 
     if (payload.type === "runFailed" && payload.module === "pdf") {
+      setPdfLogOpen(true);
       setPdf((current) => ({ ...current, running: false, logLines: [...current.logLines, `Conversion failed: ${payload.message}`] }));
       addToast("error", payload.message);
       return;
@@ -728,16 +747,16 @@ function App() {
           outputPath: "", generatedInputPath: "", summary: null, trasByDate: {}, statusText: "Ready" }));
       }
       if (kind === "calc") {
-        setPayslip((current) => ({ ...current, calcPath: selected }));
+        setPayslip((current) => ({ ...current, calcPath: selected, summary: null, lastOutputDir: "" }));
       }
       if (kind === "master") {
-        setPayslip((current) => ({ ...current, masterPath: selected }));
+        setPayslip((current) => ({ ...current, masterPath: selected, summary: null, lastOutputDir: "" }));
       }
       if (kind === "mergePrevious") {
-        setMerge((current) => ({ ...current, previousPath: selected }));
+        setMerge((current) => ({ ...current, previousPath: selected, paths: [], backupPaths: [] }));
       }
       if (kind === "mergeNew") {
-        setMerge((current) => ({ ...current, newPath: selected }));
+        setMerge((current) => ({ ...current, newPath: selected, paths: [], backupPaths: [] }));
       }
       if (kind === "pdfInput") {
         setPdf((current) => ({ ...current, inputPath: selected, result: null }));
@@ -763,7 +782,7 @@ function App() {
         selected.forEach((value) => {
           unique.set(value.toLowerCase(), value);
         });
-        return { ...current, lksPaths: [...unique.values()] };
+        return { ...current, lksPaths: [...unique.values()], summary: null, lastOutputDir: "" };
       });
     } catch (error) {
       addToast("error", String(error));
@@ -781,9 +800,9 @@ function App() {
         return;
       }
       if (target === "merge") {
-        setMerge((current) => ({ ...current, outputDir: selected }));
+        setMerge((current) => ({ ...current, outputDir: selected, paths: [], backupPaths: [] }));
       } else {
-        setPayslip((current) => ({ ...current, outputDir: selected }));
+        setPayslip((current) => ({ ...current, outputDir: selected, summary: null, lastOutputDir: "" }));
       }
     } catch (error) {
       addToast("error", String(error));
@@ -909,6 +928,20 @@ function App() {
     () => buildPayslipMetricItems(payslip.summary),
     [payslip.summary],
   );
+  const filteredRuns = useMemo(() =>
+    (history?.runs || []).filter(run => activityType === "all" || run.operation === activityType),
+  [history?.runs, activityType]);
+  const selectedRun = filteredRuns.find(run => run.id === expandedRunId) || filteredRuns[0];
+  const groupedRuns = useMemo(() => {
+    const groups = new Map<string, HistoryData["runs"]>();
+    for (const run of filteredRuns) {
+      const date = new Date(run.created_at).toLocaleDateString("en-GB", {
+        weekday: "short", day: "numeric", month: "short", year: "numeric",
+      });
+      groups.set(date, [...(groups.get(date) || []), run]);
+    }
+    return [...groups.entries()];
+  }, [filteredRuns]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -926,7 +959,7 @@ function App() {
           merge: { kind: "mergePrevious", running: merge.running },
           pdf: { kind: "pdfInput", running: pdf.running },
         } as const;
-        if (activeModule === "history" || source[activeModule].running) return;
+        if (activeModule === "history" || activeModule === "account" || source[activeModule].running) return;
         filePickerOpen.current = true;
         void browseFile(source[activeModule].kind).finally(() => { filePickerOpen.current = false; });
       }
@@ -946,7 +979,7 @@ function App() {
           <Separator className="my-4" />
 
           <nav aria-label="Workspace" className="space-y-1">
-            {Object.entries(moduleMeta).filter(([key]) => profile && (key === "history" || (profile.features[key as FeatureKey]
+            {Object.entries(moduleMeta).filter(([key]) => profile && key !== "account" && (key === "history" || (profile.features[key as FeatureKey]
               && !(access?.enforced && access.allowed && !access.features[key as FeatureKey])))).map(([key, value]) => (
               <button
                 key={key}
@@ -966,6 +999,13 @@ function App() {
           </nav>
 
           <div className="mt-auto">
+            <Separator className="my-3" />
+            <button type="button" aria-current={activeModule === "account" ? "page" : undefined}
+              onClick={() => setActiveModule("account")}
+              className={cn("w-full rounded-md border px-3 py-2 text-left text-sm font-medium",
+                activeModule === "account" ? "border-primary bg-primary text-primary-foreground" : "border-transparent hover:bg-muted")}>
+              Account
+            </button>
             <p className="text-xs text-muted-foreground">Version {version}</p>
           </div>
         </aside>
@@ -991,11 +1031,11 @@ function App() {
             </div>
           </header>
 
-          {access?.enforced && activeModule !== "history" && (
+          {access?.enforced && activeModule !== "history" && activeModule !== "account" && (
             <div className={cn("mb-3 flex shrink-0 items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs",
               access.allowed && access.days_remaining > 2 ? "border-border text-muted-foreground" : "border-foreground text-foreground")}>
               <span>{accessBlocked(activeModule as FeatureKey) && access.allowed ? "This module is not enabled for your vendor." : access.message}</span>
-              <Button variant="secondary" onClick={() => setActiveModule("history")}>Usage &amp; sync</Button>
+              <Button variant="secondary" onClick={() => setActiveModule("account")}>Open account</Button>
             </div>
           )}
 
@@ -1090,8 +1130,8 @@ function App() {
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
                     <CardHeader>
-                      <CardTitle>Generation Inputs</CardTitle>
-                      <CardDescription>Use the calculation workbook directly or attach LKS files for auto-fill.</CardDescription>
+                      <CardTitle>1. Choose your source files</CardTitle>
+                      <CardDescription>Use a filled calculation file, or add LKS files to calculate automatically.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-3">
                       <Field label="Calculation workbook">
@@ -1112,7 +1152,7 @@ function App() {
                         </div>
                       </Field>
 
-                      <Field label="LKS files (optional)">
+                      <Field label="LKS files (optional, for automatic calculation)">
                         <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
                           <Input
                             value={
@@ -1141,7 +1181,7 @@ function App() {
                         <div className="mt-2">
                           <Button
                             variant="ghost"
-                            onClick={() => setPayslip((current) => ({ ...current, lksPaths: [] }))}
+                            onClick={() => setPayslip((current) => ({ ...current, lksPaths: [], summary: null, lastOutputDir: "" }))}
                             disabled={payslip.running || payslip.lksPaths.length === 0}
                           >
                             Clear LKS Files
@@ -1154,7 +1194,7 @@ function App() {
                           <Input
                             value={payslip.salaryMonth}
                             onChange={(event) =>
-                              setPayslip((current) => ({ ...current, salaryMonth: event.target.value }))
+                              setPayslip((current) => ({ ...current, salaryMonth: event.target.value, summary: null, lastOutputDir: "" }))
                             }
                             placeholder="Example: May 2026"
                             disabled={payslip.running}
@@ -1166,7 +1206,7 @@ function App() {
                             className="calendar-input"
                             value={payslip.paymentDate}
                             onChange={(event) =>
-                              setPayslip((current) => ({ ...current, paymentDate: event.target.value }))
+                              setPayslip((current) => ({ ...current, paymentDate: event.target.value, summary: null, lastOutputDir: "" }))
                             }
                             disabled={payslip.running}
                           />
@@ -1182,18 +1222,20 @@ function App() {
                         </div>
                       </Field>
 
-                      <div className="grid grid-cols-1 gap-3 pt-2 md:grid-cols-2">
+                      <p className="text-sm font-medium">2. Create payslips</p>
+                      <div className="grid grid-cols-1 gap-3 pt-1 md:grid-cols-2">
                         <Button onClick={startPayslipRun} disabled={payslip.running || accessBlocked("payslip")}>
-                          Generate Payslips
+                          {payslip.running ? "Creating payslips..." : "Create payslips"}
                         </Button>
                         <Button
                           variant="secondary"
                           disabled={payslip.running || !payslip.lastOutputDir}
                           onClick={() => bridge?.openPath(payslip.lastOutputDir)}
                         >
-                          Open Output Folder
+                          Open payslip folder
                         </Button>
                       </div>
+                      <p role="status" className="text-xs text-muted-foreground">{payslip.running ? "Creating salary files and PDFs..." : payslip.summary ? "Payslips ready. Open the folder or review the results." : "Ready when your files and dates are set."}</p>
                     </CardContent>
                   </Card>
                 </div>
@@ -1201,11 +1243,21 @@ function App() {
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
                     <CardHeader>
-                      <CardTitle>Generation Summary</CardTitle>
-                      <CardDescription>Results from the current payslip run.</CardDescription>
+                      <CardTitle>3. Review your payslips</CardTitle>
+                      <CardDescription>{payslip.summary ? "Your files are ready. Check warnings before sharing." : "Results will appear here after generation."}</CardDescription>
                     </CardHeader>
                     <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
-                      <MetricGrid items={payslipSummaryMetrics} />
+                      {payslip.summary ? <>
+                        <div className="rounded-md border border-border bg-muted/30 p-3">
+                          <p className="text-base font-semibold">Payslips ready</p>
+                          <p className="text-sm text-muted-foreground">{payslip.summary.generatedXlsxCount} Excel files and {payslip.summary.generatedPdfCount} PDFs created.</p>
+                          <Button className="mt-3" onClick={() => bridge?.openPath(payslip.summary?.outputDir || "")}>Open payslip folder</Button>
+                        </div>
+                        {(payslip.summary.warnings.length > 0 || payslip.summary.pdfFailures.length > 0) && <p role="status" className="rounded-md border border-border p-3 text-sm font-medium">
+                          {payslip.summary.warnings.length + payslip.summary.pdfFailures.length} item(s) need attention. See details below.
+                        </p>}
+                        <MetricGrid items={payslipSummaryMetrics} />
+                      </> : <p className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">No payslips created yet.</p>}
 
                       {payslip.summary && (
                         <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-3.5">
@@ -1242,28 +1294,7 @@ function App() {
                     </CardContent>
                   </Card>
 
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
-                    <CardHeader className="flex-row items-center justify-between space-y-0">
-                      <div className="space-y-1">
-                        <CardTitle>Generation Log</CardTitle>
-                        <CardDescription>Live activity messages from the payslip workflow.</CardDescription>
-                      </div>
-                      <Button
-                        variant="ghost"
-                        onClick={() =>
-                          setPayslip((current) => ({
-                            ...current,
-                            logLines: ["No generation started yet."],
-                          }))
-                        }
-                      >
-                        Clear
-                      </Button>
-                    </CardHeader>
-                    <CardContent className="min-h-0 flex-1">
-                      <RunLog lines={payslip.logLines} />
-                    </CardContent>
-                  </Card>
+                  <LogCard open={payslipLogOpen} onToggle={() => setPayslipLogOpen(value => !value)} lines={payslip.logLines} />
                 </div>
               </div>
             ) : activeModule === "merge" ? (
@@ -1271,8 +1302,8 @@ function App() {
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Source Workbooks</CardTitle>
-                      <CardDescription>Select the previous balance first, then the new LKS. Both files are backed up before merging.</CardDescription>
+                      <CardTitle>1. Choose two LKS files</CardTitle>
+                      <CardDescription>Select the previous balance first, then the new file. Both are backed up before combining.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
                       <Field label="Previous balance LKS">
@@ -1293,37 +1324,38 @@ function App() {
                           <Button variant="secondary" onClick={() => browseDirectory("merge")} disabled={merge.running}>Browse</Button>
                         </div>
                       </Field>
-                      <div className="flex flex-wrap gap-3 pt-2">
-                        <Button onClick={startMergeRun} disabled={merge.running || accessBlocked("merge")}>Combine LKS</Button>
+                      <p className="text-sm font-medium">2. Combine files</p>
+                      <div className="flex flex-wrap gap-3 pt-1">
+                        <Button onClick={startMergeRun} disabled={merge.running || accessBlocked("merge")}>{merge.running ? "Combining..." : "Combine LKS"}</Button>
                         <Button variant="secondary" disabled={merge.running || merge.paths.length === 0} onClick={() => bridge?.openPath(merge.outputDir)}>
-                          Open Output Folder
+                          Open result folder
                         </Button>
                         <Button variant="secondary" disabled={merge.running || merge.backupPaths.length === 0} onClick={() => bridge?.openPath(directoryFromPath(merge.backupPaths[0]))}>
-                          Open Backup Folder
+                          Open backups
                         </Button>
                       </div>
+                      <p role="status" className="text-xs text-muted-foreground">{merge.running ? "Combining files and preserving source backups..." : merge.paths.length ? "Combined files ready on the right." : "Ready when both files and an output folder are selected."}</p>
                     </CardContent>
                   </Card>
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
-                    <CardHeader><CardTitle>Merge Log</CardTitle></CardHeader>
-                    <CardContent className="min-h-0 flex-1">
-                      <RunLog lines={merge.logLines} />
-                    </CardContent>
-                  </Card>
+                  <LogCard open={mergeLogOpen} onToggle={() => setMergeLogOpen(value => !value)} lines={merge.logLines} />
                 </div>
                 <Card className="min-h-0 flex flex-col overflow-hidden">
                   <CardHeader>
-                    <CardTitle>Merge Summary</CardTitle>
-                    <CardDescription>Each file holds up to 1,000 unique SOs. The first copy of a duplicate is kept.</CardDescription>
+                    <CardTitle>3. Review and open</CardTitle>
+                    <CardDescription>{merge.paths.length ? "Your combined files and backups are ready." : "Results will appear here after combining."}</CardDescription>
                   </CardHeader>
                   <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
-                    <MetricGrid items={[
+                    {merge.paths.length ? <><div className="rounded-md border border-border bg-muted/30 p-3">
+                      <p className="text-base font-semibold">Combined LKS ready</p>
+                      <p className="text-sm text-muted-foreground">Each output holds up to 1,000 unique SOs. Repeated SOs are kept once.</p>
+                      <Button className="mt-3" onClick={() => bridge?.openPath(merge.paths[0])}>Open combined LKS</Button>
+                    </div><MetricGrid items={[
                       { key: "unique", label: "Unique SOs", value: merge.paths.length ? String(merge.uniqueSos) : "--" },
                       { key: "duplicates", label: "Duplicates skipped", value: merge.paths.length ? String(merge.duplicatesSkipped) : "--" },
                       { key: "tras", label: "TRAS combined", value: merge.paths.length ? String(merge.trasCount) : "--" },
                       { key: "files", label: "Files created", value: merge.paths.length ? String(merge.paths.length) : "--" },
                       { key: "backups", label: "Source backups", value: merge.backupPaths.length ? String(merge.backupPaths.length) : "--" },
-                    ]} />
+                    ]} /></> : <p className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">No files combined yet.</p>}
                     {merge.paths.length > 0 && (
                       <div className="space-y-2">
                         {merge.paths.map((path, index) => (
@@ -1345,7 +1377,7 @@ function App() {
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Completed LKS Workbook</CardTitle>
+                      <CardTitle>1. Choose your reviewed LKS</CardTitle>
                       <CardDescription>Save your manual edits, then select the completed .xlsm file.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-4">
@@ -1355,32 +1387,33 @@ function App() {
                           <Button variant="secondary" onClick={() => browseFile("pdfInput")} disabled={pdf.running}>Browse</Button>
                         </div>
                       </Field>
+                      <p className="text-sm font-medium">2. Create PDFs</p>
                       <div className="flex flex-wrap gap-2.5">
-                        <Button onClick={startPdfRun} disabled={pdf.running || accessBlocked("pdf")}>Convert to PDF</Button>
-                        <Button variant="secondary" disabled={!pdf.result || pdf.running} onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open Output Folder</Button>
+                        <Button onClick={startPdfRun} disabled={pdf.running || accessBlocked("pdf")}>{pdf.running ? "Creating PDFs..." : "Create PDFs"}</Button>
+                        <Button variant="secondary" disabled={!pdf.result || pdf.running} onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open PDF folder</Button>
                       </div>
+                      <p role="status" className="text-xs text-muted-foreground">{pdf.running ? "Preparing the PDF files..." : pdf.result ? "PDFs ready on the right." : "Ready when your reviewed LKS is selected."}</p>
                       <p className="text-xs text-muted-foreground">The original workbook is opened read-only. PDFs are saved beside it in a PDF Exports folder.</p>
                     </CardContent>
                   </Card>
-                  <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <CardHeader><CardTitle>Conversion Log</CardTitle></CardHeader>
-                    <CardContent className="min-h-0 flex-1">
-                      <RunLog lines={pdf.logLines} />
-                    </CardContent>
-                  </Card>
+                  <LogCard open={pdfLogOpen} onToggle={() => setPdfLogOpen(value => !value)} lines={pdf.logLines} />
                 </div>
                 <Card className="flex min-h-0 flex-col overflow-hidden">
                   <CardHeader>
-                    <CardTitle>Generated PDFs</CardTitle>
-                    <CardDescription>SUMMARY and KPI together, CLAIM, and ATTACHMENT in four-page parts.</CardDescription>
+                    <CardTitle>3. Review and open</CardTitle>
+                    <CardDescription>{pdf.result ? "Your PDFs are ready for upload." : "Results will appear here after conversion."}</CardDescription>
                   </CardHeader>
                   <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
-                    <MetricGrid items={[
+                    {pdf.result ? <><div className="rounded-md border border-border bg-muted/30 p-3">
+                      <p className="text-base font-semibold">PDFs ready</p>
+                      <p className="text-sm text-muted-foreground">Summary + KPI, Claim and {pdf.result.attachment_paths.length} attachment part(s).</p>
+                      <Button className="mt-3" onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open PDF folder</Button>
+                    </div><MetricGrid items={[
                       { key: "dates", label: "Summary dates", value: pdf.result ? String(pdf.result.summary_dates) : "--" },
                       { key: "claim", label: "CLAIM SOs", value: pdf.result ? String(pdf.result.claim_sos) : "--" },
                       { key: "attachment", label: "ATTACHMENT SOs", value: pdf.result ? String(pdf.result.attachment_sos) : "--" },
                       { key: "parts", label: "ATTACHMENT PDFs", value: pdf.result ? String(pdf.result.attachment_paths.length) : "--" },
-                    ]} />
+                    ]} /></> : <p className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">No PDFs created yet.</p>}
                     {pdf.result && [
                       { label: "SUMMARY + KPI", path: pdf.result.summary_path },
                       { label: "CLAIM", path: pdf.result.claim_path },
@@ -1394,22 +1427,93 @@ function App() {
                   </CardContent>
                 </Card>
               </div>
+            ) : activeModule === "history" ? (
+              <Card className="flex h-full min-h-0 flex-col overflow-hidden">
+                <CardHeader className="shrink-0 flex-row items-center justify-between gap-3 space-y-0 border-b border-border py-4">
+                  <div className="min-w-0">
+                    <CardTitle>Run history</CardTitle>
+                    <CardDescription className="mt-1">Past work saved on this laptop.</CardDescription>
+                  </div>
+                  <Button variant="secondary" size="sm" onClick={refreshHistory}>Refresh</Button>
+                </CardHeader>
+                <CardContent className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <MonthPicker value={activityMonth} onChange={month => { setActivityMonth(month); setHistory(null); setExpandedRunId(null); }} />
+                    <div className="relative w-[150px]">
+                      <select aria-label="Activity type" value={activityType} onChange={event => { setActivityType(event.target.value); setExpandedRunId(null); }}
+                        className="h-9 w-full appearance-none rounded-md border border-input bg-card px-3 pr-9 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
+                        <option value="all">All actions</option><option value="lks">Create LKS</option><option value="payslip">Payslips</option><option value="merge">Combine LKS</option><option value="pdf">Export PDFs</option>
+                      </select>
+                      <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"><path d="m5 7.5 5 5 5-5" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                    </div>
+                    {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); setExpandedRunId(null); }} />Include older unassigned runs</label>}
+                  </div>
+                  {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
+                  <div className="grid shrink-0 grid-cols-2 divide-x divide-border rounded-lg border border-border">
+                    <div className="px-4 py-3"><p className="text-xs text-muted-foreground">Runs this month</p><p className="mt-1 text-xl font-semibold tabular-nums">{history?.total_runs ?? "--"}</p></div>
+                    <div className="px-4 py-3"><p className="text-xs text-muted-foreground">New SOs this month</p><p className="mt-1 text-xl font-semibold tabular-nums">{history?.unique_sos ?? "--"}</p></div>
+                  </div>
+                  {legacyHistory && <p className="shrink-0 text-xs text-muted-foreground">Older unassigned runs appear in the list but are not included in these totals.</p>}
+                  <div className="grid min-h-0 flex-1 grid-cols-[minmax(240px,42%)_minmax(0,1fr)] overflow-hidden rounded-lg border border-border">
+                    <div className="flex min-h-0 flex-col border-r border-border">
+                      <div className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
+                        {filteredRuns.length} {filteredRuns.length === 1 ? "result" : "results"}{history && history.total_runs > history.runs.length ? ` | latest ${history.runs.length} runs loaded` : ""}
+                      </div>
+                      <ScrollArea className="min-h-0 flex-1">
+                        {history?.runs.length === 0 && <p className="p-5 text-sm text-muted-foreground">No runs in this month. Choose another month.</p>}
+                        {history && history.runs.length > 0 && filteredRuns.length === 0 && <p className="p-5 text-sm text-muted-foreground">No runs match this action.</p>}
+                        {groupedRuns.map(([date, runs]) => <section key={date} aria-label={date}>
+                          <h3 className="border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-muted-foreground">{date}</h3>
+                          {runs.map(run => <button type="button" key={run.id} onClick={() => setExpandedRunId(run.id)}
+                            aria-label={`View summary for ${run.source_label}`} aria-current={selectedRun?.id === run.id ? "true" : undefined}
+                            className={cn("flex w-full min-w-0 items-start gap-3 border-b border-l-2 border-b-border border-l-transparent px-3 py-3 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", selectedRun?.id === run.id && "border-l-foreground bg-muted/50") }>
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate text-sm font-medium" title={run.source_label}>{run.source_label}</span>
+                              <span className="mt-1 block text-xs text-muted-foreground">{run.operation.toUpperCase()} | {new Date(run.created_at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}{run.processed_sos > 0 ? ` | ${run.processed_sos} SOs` : ""}</span>
+                            </span>
+                            <span aria-hidden="true" className="pt-1 text-muted-foreground">&gt;</span>
+                          </button>)}
+                        </section>)}
+                      </ScrollArea>
+                    </div>
+                    <div className="flex min-h-0 min-w-0 flex-col">
+                      {selectedRun ? <>
+                        <div className="shrink-0 border-b border-border px-5 py-4">
+                          <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{selectedRun.operation} run</p>
+                          <h3 className="mt-1 truncate text-base font-semibold" title={selectedRun.source_label}>{selectedRun.source_label}</h3>
+                          <p className="mt-1 text-xs text-muted-foreground">{new Date(selectedRun.created_at).toLocaleString("en-MY", { dateStyle: "medium", timeStyle: "short" })}</p>
+                          <Button className="mt-3" size="sm" disabled={!selectedRun.output_path} onClick={() => bridge?.openPath(selectedRun.output_path)}>Open result</Button>
+                        </div>
+                        <ScrollArea className="min-h-0 flex-1">
+                          <div className="p-5">
+                            <h4 className="mb-3 text-sm font-semibold">Run summary</h4>
+                            {selectedRun.summary ? <MetricGrid items={Object.entries(selectedRun.summary).map(([key, value]) => ({ key, label: key, value: String(value) }))} /> :
+                              selectedRun.operation === "lks" ? <>
+                                <p className="mb-3 text-xs text-muted-foreground">A full summary was not saved for this older run. These local counts are still available:</p>
+                                <MetricGrid items={[
+                                  { key: "processed", label: "SOs in this run", value: String(selectedRun.processed_sos) },
+                                  { key: "new", label: "New on this laptop", value: String(selectedRun.billable_sos) },
+                                  { key: "repeated", label: "Seen before here", value: String(selectedRun.repeated_sos) },
+                                ]} />
+                              </> : <p className="text-xs text-muted-foreground">This older run has no saved summary. Open its result to see the files.</p>}
+                            {selectedRun.delivery_state === "review" && <p className="mt-4 text-xs text-destructive">Sync needs attention: {selectedRun.review_reason || "Contact support. This run remains saved locally."}</p>}
+                            <p className="mt-4 border-t border-border pt-3 text-xs text-muted-foreground">Local counts only. This is not a bill.</p>
+                          </div>
+                        </ScrollArea>
+                      </> : <div className="flex flex-1 items-center justify-center p-6 text-center text-sm text-muted-foreground">Select a run to see its summary.</div>}
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
             ) : (
               <Card className="flex h-full min-h-0 flex-col overflow-hidden">
-                <CardHeader className="flex-row items-center justify-between space-y-0">
-                  <div>
-                    <CardTitle>Run History</CardTitle>
-                    <CardDescription>Local history and observation-only usage sync. Workbooks and images stay on this laptop.</CardDescription>
-                  </div>
-                  <Button variant="secondary" onClick={refreshHistory}>Refresh</Button>
-                </CardHeader>
-                <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto">
+                <CardHeader><CardTitle>Connection &amp; access</CardTitle><CardDescription>{profile?.vendor_name || "This laptop"}</CardDescription></CardHeader>
+                <CardContent className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto">
                   <div className="shrink-0 rounded-xl border border-border bg-muted/20 p-3">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium">{syncStatus?.busy ? "Connection task running..." : syncStatus?.connection.activated ? "Usage connection" : "Connect this laptop"}</p>
                         <p className="mt-1 text-xs text-muted-foreground" role="status">{syncStatus?.connection.message || "Checking connection settings..."}</p>
-                        {access && <p className={cn("mt-1 text-xs", access.enforced && !access.allowed ? "text-destructive" : "text-muted-foreground")}>{access.message}</p>}
                         {syncError && <p className="mt-1 text-xs text-destructive" role="alert">{syncError}</p>}
                       </div>
                       <div className="flex flex-wrap gap-2">
@@ -1430,29 +1534,12 @@ function App() {
                       </Button>
                     </div>
                   </div>
-                  {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); }} />Show legacy history (unassigned, not this vendor's usage)</label>}
-                  {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Runs recorded</p><p className="text-2xl font-semibold">{history?.total_runs ?? "--"}</p></div>
-                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">New unique SOs</p><p className="text-2xl font-semibold">{history?.unique_sos ?? "--"}</p></div>
-                    <div className="rounded-xl border border-border p-4"><p className="text-xs text-muted-foreground">Pending sync</p><p className="text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Job events, not SOs{history?.review_events ? ` / ${history.review_events} need review` : ""}</p></div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="rounded-md border border-border p-4"><p className="text-sm font-medium">Pending activity</p><p className="mt-1 text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Runs waiting to sync{history?.review_events ? `; ${history.review_events} need support review` : ""}.</p></div>
+                    <div className="rounded-md border border-border p-4"><p className="text-sm font-medium">Offline access</p><p className="mt-1 text-sm text-muted-foreground">{access?.message || "Checking access..."}</p></div>
                   </div>
-                  <p className="text-xs text-muted-foreground">{legacyHistory ? "Historical runs are preserved without changing their vendor. They are excluded from the new vendor totals." : "Vendor counts start at setup. Legacy SOs are not deduplicated against new runs. Counts are local, not verified billing totals across devices."}</p>
-                  <ScrollArea className="min-h-0 flex-1 rounded-xl border border-border">
-                    <div className="divide-y divide-border">
-                      {history?.runs.length === 0 && <p className="p-4 text-sm text-muted-foreground">No runs recorded yet.</p>}
-                      {history?.runs.map((run) => (
-                        <div key={run.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 p-4">
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-medium" title={run.source_label}>{run.operation.toUpperCase()} · {run.source_label}</p>
-                            <p className="text-xs text-muted-foreground">{new Date(run.created_at).toLocaleString()} · Processed {run.processed_sos} · New {run.billable_sos} · Repeated {run.repeated_sos}</p>
-                          </div>
-                          <Button variant="secondary" disabled={!run.output_path} onClick={() => bridge?.openPath(run.output_path)}>Open</Button>
-                          <p className={cn("col-span-2 text-xs", run.delivery_state === "review" ? "text-destructive" : "text-muted-foreground")}>{run.delivery_state === "pending" ? "Queued for sync" : run.delivery_state === "acknowledged" ? "Acknowledged by server - not billed" : run.delivery_state === "review" ? `Needs review: ${run.review_reason || "Contact support. Event preserved locally."}` : "Local history only - not queued"}</p>
-                        </div>
-                      ))}
-                    </div>
-                  </ScrollArea>
+                  <p className="text-xs text-muted-foreground">Workbooks and images stay on this laptop. Synced activity is observation-only, not an invoice.</p>
+                  <Button variant="secondary" className="self-start" onClick={() => setInfoOpen(true)}>App information and support</Button>
                 </CardContent>
               </Card>
             )}
@@ -1537,7 +1624,7 @@ function App() {
             <InfoRow label="Support Phone" value={supportPhone} />
           </div>
           <DialogFooter className="gap-2 pt-2">
-            {profile && <Button variant="secondary" onClick={() => { setInfoOpen(false); setActiveModule("history"); }}>Usage connection</Button>}
+            {profile && <Button variant="secondary" onClick={() => { setInfoOpen(false); setActiveModule("account"); }}>Account &amp; connection</Button>}
             <Button variant="secondary" onClick={() => bridge?.checkUpdates(activeModule)}>
               Check Updates
             </Button>
@@ -1592,6 +1679,19 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
       {children}
     </div>
   );
+}
+
+function LogCard({ open, onToggle, lines }: { open: boolean; onToggle: () => void; lines: string[] }) {
+  return <Card className={cn("min-h-0 flex flex-col", open && "flex-1 overflow-hidden")}>
+    <CardHeader>
+      <button type="button" aria-expanded={open} onClick={onToggle}
+        className="flex w-full items-center justify-between text-left text-sm font-medium">
+        <span>Run log</span><span aria-hidden="true">{open ? "-" : "+"}</span>
+      </button>
+      {!open && <CardDescription>Show detailed processing messages.</CardDescription>}
+    </CardHeader>
+    {open && <CardContent className="min-h-0 flex-1"><RunLog lines={lines} /></CardContent>}
+  </Card>;
 }
 
 function MetricGrid({

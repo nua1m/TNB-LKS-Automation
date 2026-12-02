@@ -75,6 +75,50 @@ class HistoryServiceTests(unittest.TestCase):
         self.assertEqual(history["runs"][0]["vendor_id"], "unassigned")
         self.assertEqual(self.record("lks", ["100"])["billable_sos"], 0)
 
+    def test_lks_summary_is_local_and_does_not_enter_usage_event(self):
+        self.record("lks", ["100"], vendor_id="vendor-a", device_id="device-a",
+                    summary={"Processed SOs": 1, "Rows needing review": 2,
+                             "Execution time": "4.2s", "raw_so_ids": "SECRET-SO-123"})
+        run = list_history(db_path=self.db_path, vendor_id="vendor-a")["runs"][0]
+        self.assertEqual(run["summary"], {"Processed SOs": 1, "Rows needing review": 2,
+                                           "Execution time": "4.2s"})
+        with closing(sqlite3.connect(self.db_path)) as connection:
+            payload = connection.execute("SELECT payload_json FROM usage_outbox").fetchone()[0]
+        self.assertNotIn("summary", payload)
+        self.assertNotIn("SECRET-SO-123", self.db_path.read_bytes().decode("latin1", errors="ignore"))
+
+    def test_older_runs_have_no_saved_summary(self):
+        self.record("lks", ["100"])
+        self.assertIsNone(list_history(db_path=self.db_path)["runs"][0]["summary"])
+
+    def test_other_tools_save_only_local_count_summaries(self):
+        examples = {
+            "payslip": {"PDF payslips": 4, "CLAIM SOs": 90},
+            "merge": {"Unique SOs": 90, "Files created": 2},
+            "pdf": {"ATTACHMENT PDFs": 6, "CLAIM SOs": 90},
+        }
+        for operation, summary in examples.items():
+            with self.subTest(operation=operation):
+                self.record(operation, summary={**summary, "private_path": "DO-NOT-SAVE"})
+        runs = list_history(db_path=self.db_path)["runs"]
+        for run in runs:
+            self.assertEqual(run["summary"], examples[run["operation"]])
+        self.assertNotIn(b"DO-NOT-SAVE", self.db_path.read_bytes())
+
+    def test_month_filter_uses_malaysia_local_date_and_keeps_global_pending_count(self):
+        self.record("lks", ["100"], vendor_id="vendor-a", device_id="device-a")
+        with closing(sqlite3.connect(self.db_path)) as connection, connection:
+            run_id = connection.execute("SELECT id FROM runs").fetchone()[0]
+            connection.execute("UPDATE runs SET created_at = ? WHERE id = ?", ("2026-11-30T16:30:00+00:00", run_id))
+        december = list_history(db_path=self.db_path, vendor_id="vendor-a", month="2026-12")
+        november = list_history(db_path=self.db_path, vendor_id="vendor-a", month="2026-11")
+        self.assertEqual(december["total_runs"], 1)
+        self.assertEqual(november["total_runs"], 0)
+        self.assertEqual(november["pending_events"], 1)
+        for invalid in ("2026-13", "2026-00", "0000-12", "9999-12", "all", "2026-12' OR 1=1"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                list_history(db_path=self.db_path, month=invalid)
+
     def test_failed_validation_leaves_no_run(self):
         with self.assertRaises(ValueError):
             self.record("merge", ["100"])

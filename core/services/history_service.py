@@ -6,10 +6,11 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +18,14 @@ from core.so_utils import clean_so
 
 
 DEFAULT_DB_PATH = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "TNB LKS Automation" / "history.sqlite3"
+SUMMARY_KEYS = {
+    "lks": ("Processed SOs", "Added to template", "Duplicate SOs skipped", "SOs with duplicates",
+            "Rows needing review", "Rows skipped for TRAS", "Missing OLD meter", "Missing CARD",
+            "Missing NEW meter", "Diskon found", "Execution time"),
+    "payslip": ("Excel payslips", "PDF payslips", "CLAIM SOs", "Warnings", "PDF failures"),
+    "merge": ("Unique SOs", "Duplicates skipped", "TRAS combined", "Files created", "Source backups"),
+    "pdf": ("Summary dates", "CLAIM SOs", "ATTACHMENT SOs", "ATTACHMENT PDFs"),
+}
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -73,6 +82,8 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
     columns = {row[1] for row in connection.execute("PRAGMA table_info(runs)")}
     if "device_id" not in columns:
         connection.execute("ALTER TABLE runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+    if "summary_json" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN summary_json TEXT")
     outbox_columns = {row[1] for row in connection.execute("PRAGMA table_info(usage_outbox)")}
     if "review_reason" not in outbox_columns:
         connection.execute("ALTER TABLE usage_outbox ADD COLUMN review_reason TEXT")
@@ -89,6 +100,7 @@ def record_run(
     device_id: str = "",
     app_version: str = "",
     run_id: str | None = None,
+    summary: dict | None = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict:
     """Record one completed run; repeated SOs do not add to usage."""
@@ -100,6 +112,14 @@ def record_run(
     unique_sos = list(dict.fromkeys(so for value in so_ids if (so := clean_so(value))))
     if operation != "lks" and unique_sos:
         raise ValueError("Only LKS generation can add billable SOs.")
+    if summary is not None:
+        if not isinstance(summary, dict):
+            raise ValueError("Run summary must be a dictionary.")
+        summary = {key: summary[key] for key in SUMMARY_KEYS[operation] if key in summary}
+        if any(type(value) not in (int, float, str) for value in summary.values()):
+            raise ValueError("Run summary must contain counts and short text only.")
+        if len(json.dumps(summary)) > 2048:
+            raise ValueError("Run summary is too large.")
 
     with closing(_connect(Path(db_path))) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -133,11 +153,12 @@ def record_run(
         connection.execute(
             """INSERT INTO runs
                (id, created_at, vendor_id, operation, source_label, output_path,
-                processed_sos, billable_sos, repeated_sos, app_version, device_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                processed_sos, billable_sos, repeated_sos, app_version, device_id, summary_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 run_id, created_at, vendor_id, operation,
                 source_label, output_path, len(unique_sos), billable, existing, app_version, device_id,
+                json.dumps(summary) if summary is not None else None,
             ),
         )
         connection.executemany(
@@ -162,16 +183,39 @@ def record_run(
     return {"run_id": run_id, "processed_sos": len(unique_sos), "billable_sos": billable, "repeated_sos": existing}
 
 
-def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id: str | None = None) -> dict:
+def _month_bounds(month: str) -> tuple[str, str]:
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise ValueError("Invalid history month")
+    year, number = map(int, month.split("-"))
+    if year < 1 or year >= 9999:
+        raise ValueError("Invalid history month")
+    malaysia = timezone(timedelta(hours=8))
+    start = datetime(year, number, 1, tzinfo=malaysia)
+    end = datetime(year + (number == 12), number % 12 + 1, 1, tzinfo=malaysia)
+    return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+
+
+def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100,
+                 vendor_id: str | None = None, month: str = "") -> dict:
+    conditions = []
+    parameters = []
+    if vendor_id is not None:
+        conditions.append("vendor_id = ?")
+        parameters.append(vendor_id)
+    if month:
+        start, end = _month_bounds(month)
+        conditions.extend(("created_at >= ?", "created_at < ?"))
+        parameters.extend((start, end))
+    where = " WHERE " + " AND ".join(conditions) if conditions else ""
+    vendor_where = " WHERE vendor_id = ?" if vendor_id is not None else ""
+    vendor_parameters = (vendor_id,) if vendor_id is not None else ()
     with closing(_connect(Path(db_path))) as connection:
-        where = " WHERE vendor_id = ?" if vendor_id is not None else ""
-        parameters = (vendor_id,) if vendor_id is not None else ()
         rows = connection.execute(
             """SELECT id, created_at, vendor_id, operation, source_label, output_path,
                       processed_sos, billable_sos, repeated_sos, app_version, device_id,
                       COALESCE((SELECT CASE WHEN review_reason IS NOT NULL THEN 'review' ELSE state END
                                 FROM usage_outbox WHERE event_id = runs.id), 'not_queued'),
-                      (SELECT review_reason FROM usage_outbox WHERE event_id = runs.id)
+                      (SELECT review_reason FROM usage_outbox WHERE event_id = runs.id), summary_json
                FROM runs""" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (*parameters, limit),
         ).fetchall()
@@ -181,12 +225,12 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
         legacy_count = connection.execute("SELECT COUNT(*) FROM runs WHERE vendor_id = 'unassigned'").fetchone()[0]
         pending = connection.execute(
             "SELECT COUNT(*) FROM usage_outbox JOIN runs ON runs.id = usage_outbox.event_id"
-            + where + (" AND" if where else " WHERE") + " usage_outbox.state = 'pending'", parameters
+            + vendor_where + (" AND" if vendor_where else " WHERE") + " usage_outbox.state = 'pending'", vendor_parameters
         ).fetchone()[0]
         review = connection.execute(
             "SELECT COUNT(*) FROM usage_outbox JOIN runs ON runs.id = usage_outbox.event_id"
-            + where + (" AND" if where else " WHERE") + " usage_outbox.state = 'pending' AND review_reason IS NOT NULL",
-            parameters,
+            + vendor_where + (" AND" if vendor_where else " WHERE") + " usage_outbox.state = 'pending' AND review_reason IS NOT NULL",
+            vendor_parameters,
         ).fetchone()[0]
     return {
         "total_runs": totals[0],
@@ -196,6 +240,6 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100, vendor_id
         "legacy_runs": legacy_count,
         "runs": [dict(zip((
             "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
-            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state", "review_reason",
-        ), row)) for row in rows],
+            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state", "review_reason", "summary",
+        ), row[:-1] + (json.loads(row[-1]) if row[-1] else None,))) for row in rows],
     }
