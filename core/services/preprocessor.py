@@ -1,4 +1,5 @@
 import pandas as pd
+from core.output_paths import next_available_path
 from openpyxl.utils.dataframe import dataframe_to_rows
 from openpyxl.utils import get_column_letter
 
@@ -50,7 +51,7 @@ class Preprocessor:
         import re
         
         file_path = Path(file_path).resolve()
-        temp_xlsx = file_path.with_name(file_path.stem + "_temp.xlsx")
+        temp_xlsx = next_available_path(file_path.with_name(file_path.stem + "_temp.xlsx"))
         
         # 1. Convert to XLSX (Win32Com)
         try:
@@ -179,10 +180,16 @@ class Preprocessor:
 
             # 5. Save
             clean_filename = f"LKS Data ({extracted_date}).xlsx"
-            clean_path = file_path.parent / clean_filename
-            wb.save(clean_path)
+            clean_path = next_available_path(file_path.parent / clean_filename)
+            with clean_path.open("xb") as destination:
+                try:
+                    wb.save(destination)
+                except Exception:
+                    destination.close()
+                    clean_path.unlink(missing_ok=True)
+                    raise
             
-            print(f"  Processed Legacy File -> {clean_filename}")
+            print(f"  Processed Legacy File -> {clean_path.name}")
             return clean_path
             
         finally:

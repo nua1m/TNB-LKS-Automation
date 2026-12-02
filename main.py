@@ -9,6 +9,7 @@ from ui.components import summary_block, step_progress
 from ui.colors import CYAN, GREEN, YELLOW, RED, RESET, DIM
 
 from core.excel_handler import ExcelHandler
+from core.output_paths import next_available_path
 from core.so_utils import clean_so
 from core.services.claim_service import ClaimService
 from core.services.image_injector import ImageInjector
@@ -80,7 +81,7 @@ def run_process(
     _emit(log_fn, f"{CYAN}Template    : {RESET}{template_path}")
 
     output_name = f"LKS ({data_path.stem}).xlsm"
-    output_path = data_path.parent / output_name
+    output_path = next_available_path(data_path.parent / output_name)
     _emit(log_fn, f"{CYAN}Result file : {RESET}{output_path}")
 
     start_time = time.time()
@@ -155,7 +156,7 @@ def run_process(
         _emit(log_fn, f"{YELLOW}All SOs already exist in the template. Refreshing report sheets only.{RESET}")
         handler.extend_data_sheets()
         update_report_sheets()
-        handler.save()
+        handler.save_new()
         handler.close()
         return {
             "aborted": False,
@@ -232,7 +233,7 @@ def run_process(
     update_report_sheets()
 
     step("Saving the result workbook", "Saving result workbook")
-    handler.save()
+    handler.save_new()
     handler.close()
 
     try:

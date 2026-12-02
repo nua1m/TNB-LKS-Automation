@@ -31,6 +31,17 @@ class ExcelHandler:
         print(f"Saving workbook to: {self.output_path.name}...")
         self.wb.save(self.output_path)
 
+    def save_new(self):
+        """Create a generated result exclusively, even if another run chose the same name."""
+        print(f"Saving workbook to: {self.output_path.name}...")
+        with self.output_path.open("xb") as destination:
+            try:
+                self.wb.save(destination)
+            except Exception:
+                destination.close()
+                self.output_path.unlink(missing_ok=True)
+                raise
+
     @staticmethod
     def _extend_data_sheet(worksheet, last_column):
         last_data_row = max(
