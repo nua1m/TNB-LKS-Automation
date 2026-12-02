@@ -16,18 +16,13 @@ from core.services.usage_sync import UsageSync
 from core.services.offline_permit import OfflinePermit
 from core.services.sync_storage import SyncError, SyncPaths
 from core.services.sync_scheduler import background_status, configure_background
-from core.services.lks_merge_service import merge_lks
-from core.services.pdf_export_service import export_lks_pdfs
-from core.services.payslip_service import (
+from core.services.payslip_paths import (
     DEFAULT_CALC_PATH,
     DEFAULT_LKS_SAMPLE_PATH,
     DEFAULT_MASTER_PATH,
     DEFAULT_OUTPUT_DIR,
-    format_claim_summary_lines,
-    generate_payslips,
 )
-from main import run_process
-from ui_theme import apply_app_palette
+from ui_theme import apply_app_palette, apply_light_title_bar
 from updater import APP_DIR, get_latest_release, should_update
 
 try:
@@ -48,6 +43,12 @@ VERSION = VERSION_FILE.read_text(encoding="utf-8").strip() if VERSION_FILE.exist
 WEB_UI_DIR = APP_DIR / "web_ui"
 INDEX_FILE = WEB_UI_DIR / "index.html"
 ANSI_PATTERN = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def run_process(*args, **kwargs):
+    # Called on the LKS worker, not on the window's startup/input thread.
+    from main import run_process as process
+    return process(*args, **kwargs)
 
 
 class WebLksWorker(QObject):
@@ -127,6 +128,8 @@ class WebPayslipWorker(QObject):
 
     def run(self) -> None:
         try:
+            from core.services.payslip_service import generate_payslips, format_claim_summary_lines
+
             if self.lks_paths:
                 self.log_message.emit("Loading LKS CLAIM workbooks...")
                 self.log_message.emit("Building calculation workbook from CLAIM rows...")
@@ -176,6 +179,8 @@ class WebMergeWorker(QObject):
 
         pythoncom.CoInitialize()
         try:
+            from core.services.lks_merge_service import merge_lks
+
             result = merge_lks(self.previous, self.new, self.output_dir, log=self.progress.emit)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -206,6 +211,8 @@ class WebPdfWorker(QObject):
 
         pythoncom.CoInitialize()
         try:
+            from core.services.pdf_export_service import export_lks_pdfs
+
             result = export_lks_pdfs(self.source, log=self.progress.emit)
         except Exception as exc:
             self.failed.emit(str(exc))
@@ -219,20 +226,10 @@ class WebPdfWorker(QObject):
         self.finished.emit(result)
 
 
-class WebUpdateWorker(QObject):
-    finished = Signal(dict)
-
-    def run(self) -> None:
-        try:
-            release = get_latest_release()
-            self.finished.emit({"release": release})
-        except Exception as exc:
-            self.finished.emit({"error": str(exc)})
-
-
 class Bridge(QObject):
     eventEmitted = Signal(str)
     queuedEvent = Signal(str)
+    updateResult = Signal(dict)
 
     def __init__(self, window: "ModernShellWindow"):
         super().__init__(window)
@@ -245,11 +242,16 @@ class Bridge(QObject):
         self.merge_worker: WebMergeWorker | None = None
         self.pdf_thread: QThread | None = None
         self.pdf_worker: WebPdfWorker | None = None
-        self.update_thread: QThread | None = None
-        self.update_worker: WebUpdateWorker | None = None
+        self.update_thread: threading.Thread | None = None
+        self.update_silent = False
+        self.startup_ready = False
         self.sync_busy = False
         self.sync_enabled = False
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_busy = False
+        self._snapshot_request = None
         self.queuedEvent.connect(self._dispatch_event)
+        self.updateResult.connect(self._handle_update_check)
 
     def _emit(self, payload: dict) -> None:
         self.queuedEvent.emit(json.dumps({**payload, "eventId": uuid4().hex}))
@@ -342,17 +344,52 @@ class Bridge(QObject):
         return json.dumps({"connection": UsageSync().public_status(), "background": background_status(),
                            "busy": self.sync_busy, "access": access})
 
+    @Slot(str, bool, bool)
+    def requestSnapshot(self, request_id: str, include_history: bool, legacy: bool):
+        # SQLite and protected-permit I/O must not block painting or window input.
+        # Coalesce requests to the newest view rather than spawning a thread per click.
+        with self._snapshot_lock:
+            self._snapshot_request = (request_id, include_history, legacy)
+            if self._snapshot_busy:
+                return
+            self._snapshot_busy = True
+
+        def read_snapshots():
+            while True:
+                with self._snapshot_lock:
+                    request = self._snapshot_request
+                    self._snapshot_request = None
+                    if request is None:
+                        self._snapshot_busy = False
+                        return
+                request_id, include_history, legacy = request
+                try:
+                    self._emit({
+                        "type": "snapshotLoaded", "requestId": request_id,
+                        "status": json.loads(self.getSyncStatus()),
+                        "history": json.loads(self.getHistory(legacy)) if include_history else None,
+                    })
+                except RuntimeError:
+                    # The window can close while this daemon finishes reading.
+                    with self._snapshot_lock:
+                        self._snapshot_busy = False
+                    return
+                except Exception:
+                    self._emit({"type": "snapshotFailed", "requestId": request_id})
+
+        threading.Thread(target=read_snapshots, name="autolks-ui-snapshot", daemon=True).start()
+
     def _start_sync_action(self, action: str, payload=None, *, notify=True):
         if self.sync_busy:
             if notify:
                 self._emit({"type": "toast", "level": "info", "message": "A connection task is already running."})
             return
         self.sync_busy = True
-        self._emit({"type": "syncChanged", "status": json.loads(self.getSyncStatus())})
 
         def perform():
             error = ""
             try:
+                self._emit({"type": "syncChanged", "status": json.loads(self.getSyncStatus())})
                 client = UsageSync()
                 if action == "activate":
                     client.activate(payload.get("code"), payload.get("label"))
@@ -489,38 +526,81 @@ class Bridge(QObject):
 
     @Slot(str)
     def checkUpdates(self, _module: str = "") -> None:
-        if self.update_thread is not None:
-            return
-        self.update_thread = QThread(self.window)
-        self.update_worker = WebUpdateWorker()
-        self.update_worker.moveToThread(self.update_thread)
-        self.update_thread.started.connect(self.update_worker.run)
-        self.update_worker.finished.connect(self._handle_update_check)
-        self.update_worker.finished.connect(self.update_thread.quit)
-        self.update_thread.finished.connect(self.update_worker.deleteLater)
-        self.update_thread.finished.connect(self.update_thread.deleteLater)
-        self.update_thread.finished.connect(self._clear_update_check)
-        self.update_thread.start()
+        self._begin_update_check(silent=False)
 
     @Slot()
-    def _clear_update_check(self) -> None:
-        self.update_worker = None
-        self.update_thread = None
+    def uiReady(self) -> None:
+        if self.startup_ready:
+            return
+        self.startup_ready = True
+        # Start network work only after React has mounted and painted its shell.
+        QTimer.singleShot(1500, self, lambda: self._begin_update_check(silent=True))
+        QTimer.singleShot(2500, self, self.syncSilently)
+
+    def _begin_update_check(self, *, silent: bool) -> None:
+        if self.update_thread is not None:
+            if not silent:
+                self.update_silent = False
+            return
+        self.update_silent = silent
+
+        def check():
+            try:
+                result = {"release": get_latest_release()}
+            except Exception as exc:
+                result = {"error": str(exc)}
+            try:
+                self.updateResult.emit(result)
+            except RuntimeError:
+                pass  # The user closed the window while the network was slow.
+
+        # Read-only network work must not delay shutdown or destroy a running QThread.
+        self.update_thread = threading.Thread(target=check, name="autolks-update-check", daemon=True)
+        self.update_thread.start()
+
+    def _work_is_active(self):
+        return self.sync_busy or any(worker is not None for worker in
+            (self.lks_thread, self.payslip_thread, self.merge_thread, self.pdf_thread))
 
     @Slot(dict)
     def _handle_update_check(self, result: dict) -> None:
+        self.update_thread = None
         if result.get("error"):
-            self._emit({"type": "toast", "level": "error", "message": f"Could not check for updates: {result['error']}"})
+            if not self.update_silent:
+                self._emit({"type": "toast", "level": "error", "message": f"Could not check for updates: {result['error']}"})
             return
         release = result.get("release")
         if not release or not release.get("version"):
-            self._emit({"type": "toast", "level": "info", "message": "No release is available yet."})
+            if not self.update_silent:
+                self._emit({"type": "toast", "level": "info", "message": "No release is available yet."})
             return
         if not should_update(VERSION, release["version"]):
-            self._emit({"type": "toast", "level": "success", "message": f"You are up to date (v{VERSION})."})
+            if not self.update_silent:
+                self._emit({"type": "toast", "level": "success", "message": f"You are up to date (v{VERSION})."})
+            return
+        if self.update_silent:
+            self._emit({"type": "toast", "level": "info", "message":
+                f"Update {release['version']} is available. Open Information > Check Updates to install."})
+            return
+        if self._work_is_active():
+            self._emit({"type": "toast", "level": "info", "message":
+                "An update is available. Finish the current task or sync, then check again."})
+            return
+        if QMessageBox.question(self.window, "Update available",
+                f"Version {release['version']} is available. Close the app and open the updater? "
+                "The app will reopen afterwards.") != QMessageBox.Yes:
+            return
+        if self._work_is_active():
+            self._emit({"type": "toast", "level": "info", "message":
+                "A task or sync started while confirming. Finish it, then check updates again."})
             return
         try:
-            subprocess.Popen([sys.executable, str(APP_DIR / "updater.py"), "--check-only"], cwd=str(APP_DIR))
+            import os
+
+            # No files or dependencies may change underneath the running process.
+            subprocess.Popen([sys.executable, str(APP_DIR / "updater.py"),
+                "--wait-pid", str(os.getpid()), "--launch", "modern_shell.py"], cwd=str(APP_DIR))
+            self.window.close()
         except Exception as exc:
             self._emit({"type": "toast", "level": "error", "message": str(exc)})
 
@@ -823,7 +903,7 @@ class Bridge(QObject):
 class ModernShellWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"TNB Automation Workspace v{VERSION}")
+        self.setWindowTitle(f"AutoLKS v{VERSION}")
         self.resize(1440, 960)
         self.setMinimumSize(1180, 760)
 
@@ -843,7 +923,6 @@ class ModernShellWindow(QMainWindow):
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self.bridge.syncSilently)
         self.sync_timer.start(5 * 60 * 1000)
-        QTimer.singleShot(2000, self.bridge.syncSilently)
 
         refresh_action = QAction("Reload UI", self)
         refresh_action.triggered.connect(self.view.reload)
@@ -854,7 +933,7 @@ class ModernShellWindow(QMainWindow):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("TNB Automation Workspace")
+    app.setApplicationName("AutoLKS")
     app.setOrganizationName("TNB LKS")
     app.setStyle("Fusion")
     app.setPalette(apply_app_palette(app.palette()))
@@ -865,6 +944,7 @@ def main() -> int:
 
     window = ModernShellWindow()
     window.showMaximized()
+    apply_light_title_bar(int(window.winId()))
     return app.exec()
 
 

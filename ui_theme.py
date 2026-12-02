@@ -1,13 +1,50 @@
 from __future__ import annotations
 
+import ctypes
+import sys
+
 from PySide6.QtGui import QColor, QPalette
 
 
 def apply_app_palette(palette: QPalette) -> QPalette:
-    palette.setColor(QPalette.Window, QColor("#f5f7fa"))
+    palette.setColor(QPalette.Window, QColor("#f7f7f7"))
     palette.setColor(QPalette.Base, QColor("#ffffff"))
     palette.setColor(QPalette.Button, QColor("#ffffff"))
+    palette.setColor(QPalette.WindowText, QColor("#1c1c1c"))
+    palette.setColor(QPalette.Text, QColor("#1c1c1c"))
+    palette.setColor(QPalette.ButtonText, QColor("#1c1c1c"))
+    palette.setColor(QPalette.Highlight, QColor("#1c1c1c"))
+    palette.setColor(QPalette.HighlightedText, QColor("#ffffff"))
     return palette
+
+
+def apply_light_title_bar(hwnd: int) -> bool:
+    """Tint native Windows chrome; never replace its system buttons."""
+    if sys.platform != "win32":
+        return False
+
+    try:
+        from ctypes import wintypes
+
+        dwm = ctypes.WinDLL("dwmapi")
+        set_attribute = dwm.DwmSetWindowAttribute
+        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        set_attribute.restype = ctypes.c_long
+
+        def set_color(attribute: int, color: str) -> bool:
+            rgb = QColor(color)
+            colorref = wintypes.DWORD(rgb.red() | (rgb.green() << 8) | (rgb.blue() << 16))
+            return set_attribute(hwnd, attribute, ctypes.byref(colorref), ctypes.sizeof(colorref)) == 0
+
+        # Ask Windows for light caption controls even when the OS uses dark mode.
+        light_mode = wintypes.DWORD(0)
+        set_attribute(hwnd, 20, ctypes.byref(light_mode), ctypes.sizeof(light_mode))
+
+        if sys.getwindowsversion().build < 22000:
+            return True  # Windows 10 has no supported custom caption colour.
+        return set_color(35, "#f7f7f7") and set_color(36, "#1c1c1c")
+    except (AttributeError, OSError, ValueError):
+        return False  # Older Windows builds retain their normal title bar.
 
 
 def panel_stylesheet() -> str:

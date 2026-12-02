@@ -36,6 +36,12 @@ async function main() {
           output_path: "", delivery_state: i === 0 ? "review" : "acknowledged", review_reason: "Synthetic conflict. Contact support." })) };
       let eventHandler;
       let counter = 0;
+      window.__snapshotReads = 0;
+      window.__emitDesktop = payload => {
+        const event = JSON.stringify({ eventId: `test-${++counter}`, ...payload });
+        eventHandler(event);
+        window.__tnbDispatchEvent(event);
+      };
       const emit = (action, notify = true) => {
         const event = JSON.stringify({ eventId: `test-${++counter}`, type: "syncChanged", status, action, notify });
         eventHandler(event);
@@ -49,10 +55,13 @@ async function main() {
         emit("sync", false);
       };
       const bridge = {
+        uiReady: () => { window.__uiReady = true; },
         eventEmitted: { connect: handler => { eventHandler = handler; }, disconnect: () => {} },
         getInitialState: callback => callback(JSON.stringify({ profile, defaults: {}, version: "test" })),
-        getHistory: (_, callback) => callback(JSON.stringify(history)),
-        getSyncStatus: callback => callback(JSON.stringify(status)),
+        requestSnapshot: (requestId, includeHistory) => {
+          ++window.__snapshotReads;
+          window.__emitDesktop({ type: "snapshotLoaded", requestId, status, history: includeHistory ? history : null });
+        },
         activateDevice: raw => {
           const input = JSON.parse(raw);
           window.__activationShape = { keys: Object.keys(input).sort(), label: input.label, codeLength: input.code.length };
@@ -65,6 +74,11 @@ async function main() {
         },
         syncUsageNow: () => emit("sync"),
         copyDeviceId: () => {},
+        pickFile: (kind, callback) => {
+          window.__pickedKind = kind;
+          callback("C:\\Synthetic\\input.xls");
+        },
+        checkUpdates: () => window.__emitDesktop({ type: "toast", message: "Already up to date." }),
       };
       window.qt = { webChannelTransport: {} };
       window.QWebChannel = function (_, callback) { callback({ objects: { bridge } }); };
@@ -72,6 +86,68 @@ async function main() {
     const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "autolks-sync-ui-"));
     await page.setViewportSize({ width: 1180, height: 720 });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.waitForFunction(() => window.__uiReady === true);
+    for (const title of ["Create LKS", "Payslip Generator", "Combine LKS", "PDF Conversion"]) {
+      await page.getByRole("navigation", { name: "Workspace" }).getByRole("button", { name: title, exact: true }).click();
+      if (title === "Create LKS") {
+        assert.equal(await page.getByRole("region", { name: "Run log" }).count(), 0, "Technical log starts collapsed");
+        assert.equal(await page.getByText("Run numbers").count(), 0, "Empty results do not show technical counters");
+        await page.getByRole("button", { name: "Run log" }).click();
+      }
+      const log = await page.getByRole("region", { name: "Run log" }).boundingBox();
+      assert.ok(log && log.height > 50 && log.y + log.height <= 720, `${title}: log fits minimum window`);
+      await page.screenshot({ path: path.join(artifacts, `${title.split(' ')[0].toLowerCase()}-1180.png`) });
+    }
+    await page.getByRole("button", { name: "Create LKS", exact: true }).first().click();
+    await page.keyboard.press("Control+o");
+    assert.equal(await page.evaluate(() => window.__pickedKind), "lksInput", "Ctrl+O opens the current module's picker");
+    const snapshotReads = await page.evaluate(() => window.__snapshotReads);
+    await page.keyboard.press("F1");
+    await page.getByRole("dialog").waitFor();
+    assert.equal(await page.evaluate(() => window.__snapshotReads), snapshotReads, "Opening information does not trigger disk reads");
+    await page.getByRole("button", { name: "Check Updates", exact: true }).click();
+    assert.equal(await page.getByText("Already up to date.", { exact: true }).count(), 1);
+    const toastAboveDialog = await page.getByText("Already up to date.", { exact: true }).evaluate(el => {
+      // Toasts intentionally ignore pointer events. Compare stacking contexts instead.
+      return Number(getComputedStyle(el.closest('[role="status"]')).zIndex) >
+        Number(getComputedStyle(document.querySelector('[role="dialog"]')).zIndex);
+    });
+    assert.ok(toastAboveDialog, "Update notification sits above the dialog overlay");
+    await page.screenshot({ path: path.join(artifacts, "information.png") });
+    await page.keyboard.press("Escape");
+    await page.getByText("Already up to date.", { exact: true }).waitFor({ state: "hidden" });
+    await page.evaluate(() => {
+      window.__emitDesktop({ type: "runStarted", module: "lks" });
+      for (let i = 0; i < 5000; i++) window.__emitDesktop({ type: "log", module: "lks", message: `SO progress ${i}` });
+      window.__emitDesktop({ type: "runCompleted", module: "lks", result: { aborted: false, summary: { "Processed SOs": 5000 } } });
+    });
+    const logText = await page.getByRole("region", { name: "Run log" }).innerText();
+    assert.equal((logText.match(/SO progress /g) || []).length, 5000, "Batched dual-delivered logs lose no lines and have no duplicates");
+    assert.ok(logText.indexOf('SO progress 4999') < logText.indexOf('Run completed.'), "Completion follows all log messages");
+    await page.evaluate(() => {
+      window.__emitDesktop({ type: "runStarted", module: "lks" });
+      window.__emitDesktop({ type: "runCompleted", module: "lks", result: {
+        aborted: false, outputPath: "C:\\Synthetic\\LKS.xlsm", generatedInputPath: "C:\\Synthetic\\Raw.xlsx",
+        summary: { "Processed SOs": 900, "Rows needing review": 7, "Duplicate SOs skipped": 12 },
+        trasByDate: Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`${i + 1} Dec 2026`, 2])),
+      } });
+    });
+    await page.getByText("7 rows to review").waitFor();
+    assert.ok(await page.getByRole("button", { name: "Open LKS" }).isEnabled());
+    assert.equal(await page.getByText("TRAS by date").count(), 0, "Long TRAS list is outside the fixed result card");
+    const resultContent = page.getByText("3. Review and open").locator("xpath=../following-sibling::div");
+    const resultFits = await resultContent.evaluate(node => node.scrollHeight <= node.clientHeight + 1);
+    assert.ok(resultFits, "Result content fits without an internal scrollbar");
+    await page.getByRole("button", { name: "View all counts and TRAS dates" }).click();
+    await page.getByRole("dialog").getByText("LKS run counts").waitFor();
+    await page.getByRole("dialog").getByText("Duplicate SOs").waitFor();
+    await page.getByRole("dialog").getByText("31 Dec 2026").waitFor();
+    await page.keyboard.press("Escape");
+    await page.screenshot({ path: path.join(artifacts, "lks-ready.png") });
+    await page.getByRole("button", { name: "Information", exact: true }).click();
+    await page.getByRole("dialog").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByText("LKS workbook generated.", { exact: true }).first().waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "History & Usage" }).click();
     await page.getByRole("button", { name: "Activate laptop", exact: true }).click();
     const dialog = page.getByRole("dialog");
@@ -100,11 +176,11 @@ async function main() {
     }
     await page.evaluate(() => window.__setAccess(true));
     assert.equal(await page.getByRole("button", { name: "Payslip Generator" }).count(), 0);
-    await page.getByRole("button", { name: "LKS Automation" }).click();
+    await page.getByRole("button", { name: "Create LKS", exact: true }).first().click();
     await page.getByText("Offline access: 1 day remaining.", { exact: true }).waitFor();
     await page.evaluate(() => window.__setAccess(false));
     await page.getByText("Offline access expired. Sync to renew.", { exact: true }).waitFor();
-    assert.ok(await page.getByRole("button", { name: "Run LKS Automation", exact: true }).isDisabled());
+    assert.ok(await page.getByRole("main").getByRole("button", { name: "Create LKS", exact: true }).isDisabled());
     await page.getByRole("button", { name: "Usage & sync" }).click();
     assert.ok(await page.getByRole("button", { name: "Sync now", exact: true }).isEnabled());
     await page.screenshot({ path: path.join(artifacts, "expired-access.png") });

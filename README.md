@@ -264,10 +264,44 @@ and recovery plan. Never ship private keys, test signing keys or user state in Z
 ## Current Desktop Flow
 
 1. Launch `Run LKS Automation.bat`
-2. The updater checks GitHub Releases for a newer version
-3. If an update exists, the user can approve the update
-4. The desktop app opens with tabs for `LKS Automation` and `Payslip Generator`
-5. Use the `LKS Automation` tab to select the input workbook and process it
+2. The launcher reuses `.venv` and checks the requirements hash; installation only runs when it changes
+3. The desktop window opens without waiting for GitHub
+4. After the interface is ready, update checking and usage sync start in the background
+5. Use the available module tabs to select workbooks and process them
+
+If a new release is found, a notification points to **Information > Check Updates**.
+The automatic check stays quiet when offline or already up to date. Manual checks
+still report errors. Installation requires confirmation and no active job or sync;
+the updater waits for the old process to exit, applies the update, checks dependencies
+and relaunches the app. Cancelling the update prompt also relaunches the app.
+
+### Desktop interface and responsiveness
+
+The desktop shell uses locally bundled React/TypeScript inside PySide6's QtWebEngine,
+not a remotely hosted website. Excel/COM work remains on the laptop. The interface
+uses a neutral black-and-white palette, compact controls and Windows system fonts.
+
+- `F1` opens App Information. `Ctrl+O` selects the current module's main workbook.
+  Shortcuts do not open another picker while a dialog or that module's run is active.
+- Status and history snapshots run in a background thread. Repeated requests are
+  coalesced, and the UI ignores responses for older selections. Opening Information
+  does not trigger disk reads. Job-start licence checks remain unchanged.
+- Log messages are grouped into 50 ms batches, then flushed before completion,
+  failure or a new run. All messages are retained; the view follows new output only
+  when already at the bottom. Both bridge transports retain event-ID deduplication.
+- Rebuild bundled assets with `npm.cmd run build` from `frontend`. Restart the
+  desktop app after changing both Python bridge code and frontend assets.
+- Excel and PDF libraries load on the corresponding processing worker's first run,
+  rather than before the window opens. The first run therefore includes their import
+  cost; subsequent runs reuse the loaded modules. No licence checks are skipped.
+- Run `python scripts/benchmark_startup.py` for five fresh-process import timings.
+  On the development laptop, the median fell from 0.794 s to 0.231 s after lazy loading
+  (warm OS file cache). This measures imports, not full launch or Excel execution.
+- Regression checks: `python -m unittest discover -s tests -q`, plus
+  `node --test tests/bridge-events.test.cjs tests/log-batch.test.cjs` from `frontend`.
+  `node frontend/tests/sync-ui-smoke.cjs` uses Playwright and synthetic bridge data
+  to check layouts, shortcuts, notifications, access controls and a 5,000-log burst.
+  These checks do not measure real Excel processing speed.
 
 ## Payslip Generator Flow
 
@@ -367,7 +401,8 @@ If the tool is later sold to other vendors, the app should move toward:
 ## Tech Stack
 
 - Python 3.10+
-- PySide6/Qt for the current desktop launcher
+- PySide6/QtWebEngine for the desktop shell and native file dialogs
+- React, TypeScript, Tailwind CSS and Radix UI for the locally bundled interface
 - Pandas for data processing
 - OpenPyXL and Xlwings for Excel handling
 - Requests and BeautifulSoup4 for supporting data and image workflows

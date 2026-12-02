@@ -45,16 +45,16 @@ const config: Config = {
         },
       },
       borderRadius: {
-        xl: "1rem",
-        lg: "0.9rem",
-        md: "0.75rem",
-        sm: "0.5rem",
+        xl: "0.625rem",
+        lg: "0.5rem",
+        md: "0.375rem",
+        sm: "0.25rem",
       },
       boxShadow: {
-        panel: "0 18px 38px rgba(15, 23, 42, 0.06)",
+        panel: "none",
       },
       fontFamily: {
-        sans: ["Inter", "Segoe UI", "Arial", "sans-serif"],
+        sans: ["Segoe UI", "Inter", "Arial", "sans-serif"],
         mono: ["SFMono-Regular", "Consolas", "monospace"],
       },
     },

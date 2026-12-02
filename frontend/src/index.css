@@ -4,28 +4,29 @@
 
 @layer base {
   :root {
-    --background: 210 20% 98%;
-    --foreground: 215 28% 17%;
+    color-scheme: light;
+    --background: 0 0% 97%;
+    --foreground: 0 0% 11%;
     --card: 0 0% 100%;
-    --card-foreground: 215 28% 17%;
+    --card-foreground: 0 0% 11%;
     --popover: 0 0% 100%;
-    --popover-foreground: 215 28% 17%;
-    --primary: 145 76% 27%;
+    --popover-foreground: 0 0% 11%;
+    --primary: 0 0% 11%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 24% 96%;
-    --secondary-foreground: 215 25% 27%;
-    --muted: 210 24% 96%;
-    --muted-foreground: 215 16% 47%;
-    --accent: 145 45% 95%;
-    --accent-foreground: 145 76% 22%;
-    --destructive: 0 68% 46%;
+    --secondary: 0 0% 95%;
+    --secondary-foreground: 0 0% 20%;
+    --muted: 0 0% 95%;
+    --muted-foreground: 0 0% 40%;
+    --accent: 0 0% 92%;
+    --accent-foreground: 0 0% 11%;
+    --destructive: 0 0% 20%;
     --destructive-foreground: 0 0% 100%;
-    --success: 145 76% 27%;
+    --success: 0 0% 20%;
     --success-foreground: 0 0% 100%;
-    --border: 214 22% 88%;
-    --input: 214 22% 86%;
-    --ring: 145 76% 27%;
-    --radius: 1rem;
+    --border: 0 0% 85%;
+    --input: 0 0% 78%;
+    --ring: 0 0% 25%;
+    --radius: 0.5rem;
   }
 
   * {
@@ -41,6 +42,30 @@
   body {
     @apply overflow-hidden bg-background text-foreground font-sans antialiased;
   }
+
+  button, nav, label {
+    user-select: none;
+  }
+
+  button, input, select {
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: #b8b8b8;
+    background-clip: padding-box;
+    border: 3px solid transparent;
+    border-radius: 8px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background-color: #888; }
+  ::-webkit-scrollbar-corner { background: transparent; }
 
   input[type="date"].calendar-input {
     appearance: none;
@@ -60,7 +85,7 @@
 
 @layer components {
   .surface {
-    @apply rounded-[20px] border border-border bg-card shadow-panel;
+    @apply rounded-lg border border-border bg-card;
   }
 
   .eyebrow {

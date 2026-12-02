@@ -23,6 +23,8 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { cn } from "@/lib/utils";
 import { acceptBridgeEvent } from "@/lib/bridge-events";
+import { createLogBatch } from "@/lib/log-batch";
+import { RunLog } from "@/components/run-log";
 
 type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history";
 type FeatureKey = Exclude<ModuleKey, "history">;
@@ -86,6 +88,8 @@ type PayslipRunResult = Extract<
 >["result"];
 
 type DesktopEvent =
+  | { type: "snapshotLoaded"; requestId: string; status: SyncStatus; history: HistoryData | null }
+  | { type: "snapshotFailed"; requestId: string }
   | { type: "syncChanged"; status: SyncStatus; error?: string; notify?: boolean; action?: string }
   | { type: "toast"; level?: "info" | "success" | "error"; message: string }
   | { type: "log"; module: ModuleKey; message: string }
@@ -163,8 +167,8 @@ type DesktopBridge = {
     disconnect: (handler: (payload: string) => void) => void;
   };
   getInitialState: (callback: (value: string) => void) => void;
-  getHistory: (legacy: boolean, callback: (value: string) => void) => void;
-  getSyncStatus: (callback: (value: string) => void) => void;
+  uiReady: () => void;
+  requestSnapshot: (requestId: string, includeHistory: boolean, legacy: boolean) => void;
   activateDevice: (payload: string) => void;
   syncUsageNow: () => void;
   setBackgroundSync: (enabled: boolean) => void;
@@ -254,9 +258,8 @@ const moduleMeta: Record<
 > = {
   lks: {
     label: "Operations",
-    title: "LKS Automation",
-    description:
-      "Prepare the LKS workbook, review duplicates and TRAS output, and open the generated files.",
+    title: "Create LKS",
+    description: "Turn a 3MS export into an LKS workbook.",
   },
   payslip: {
     label: "Payroll",
@@ -296,6 +299,11 @@ const lksSummarySchema: Array<{ key: string; label: string }> = [
 
 function App() {
   const seenEventIds = useRef(new Set<string>());
+  const snapshotRequest = useRef(0);
+  const snapshotSelection = useRef("");
+  const filePickerOpen = useRef(false);
+  const logBatch = useRef<ReturnType<typeof createLogBatch<Extract<DesktopEvent, { type: "log" }>>> | null>(null);
+  if (!logBatch.current) logBatch.current = createLogBatch(deliverLogs);
   const [profile, setProfile] = useState<VendorProfile | null>(null);
   const [setupReady, setSetupReady] = useState(false);
   const [setupError, setSetupError] = useState("");
@@ -332,6 +340,8 @@ function App() {
     trasByDate: {},
     statusText: "Ready",
   });
+  const [lksLogOpen, setLksLogOpen] = useState(false);
+  const [lksNumbersOpen, setLksNumbersOpen] = useState(false);
 
   const [payslip, setPayslip] = useState<PayslipState>({
     running: false,
@@ -433,47 +443,50 @@ function App() {
 
     return () => {
       cancelled = true;
+      logBatch.current?.cancel();
       eventSubscription?.bridge.eventEmitted.disconnect(eventSubscription.handler);
       if (window.__tnbDispatchEvent === handler) delete window.__tnbDispatchEvent;
     };
   }, []);
 
-  useEffect(() => {
-    if (activeModule !== "history" || !bridge || !profile) return;
-    let cancelled = false;
-    bridgeCall<string>(bridge, "getHistory", legacyHistory)
-      .then((raw) => { if (!cancelled) setHistory(JSON.parse(raw) as HistoryData); })
-      .catch((error) => { if (!cancelled) addToast("error", String(error)); });
-    return () => { cancelled = true; };
-  }, [activeModule, bridge, profile, legacyHistory, historyRevision]);
-
-  async function refreshHistory() {
-    if (!bridge) return;
-    try {
-      setHistory(JSON.parse(await bridgeCall<string>(bridge, "getHistory", legacyHistory)) as HistoryData);
-      setSyncStatus(JSON.parse(await bridgeCall<string>(bridge, "getSyncStatus")) as SyncStatus);
-    } catch (error) {
-      addToast("error", String(error));
-    }
+  function refreshHistory() {
+    bridge?.requestSnapshot(String(++snapshotRequest.current), activeModule === "history", legacyHistory);
   }
 
   useEffect(() => {
+    if (!bridge || !setupReady) return;
+    let secondFrame = 0;
+    const firstFrame = requestAnimationFrame(() => {
+      secondFrame = requestAnimationFrame(() => bridge.uiReady());
+    });
+    return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+  }, [bridge, setupReady]);
+
+  useEffect(() => {
     if (!bridge || !profile) return;
-    let cancelled = false;
-    const refresh = async () => {
-      try {
-        const result = JSON.parse(await bridgeCall<string>(bridge, "getSyncStatus")) as SyncStatus;
-        if (!cancelled) setSyncStatus(result);
-        if (activeModule === "history") {
-          const data = JSON.parse(await bridgeCall<string>(bridge, "getHistory", legacyHistory)) as HistoryData;
-          if (!cancelled) setHistory(data);
-        }
-      } catch { /* Background status polling must not create repeated notification popups. */ }
+    const selection = `${profile.vendor_id}:${legacyHistory}`;
+    if (snapshotSelection.current !== selection) {
+      snapshotSelection.current = selection;
+      setHistory(null);
+    }
+    refreshHistory();
+    const timer = window.setInterval(refreshHistory, activeModule === "history" ? 10000 : 60000);
+    return () => { window.clearInterval(timer); ++snapshotRequest.current; };
+  }, [bridge, profile, activeModule, legacyHistory, historyRevision]);
+
+  function deliverLogs(events: Array<Extract<DesktopEvent, { type: "log" }>>) {
+    const append = (lines: string[], placeholder: string, messages: string[]) => {
+      const next = [...trimPlaceholder(lines, placeholder)];
+      for (const message of messages) if (next[next.length - 1] !== message) next.push(message);
+      return next;
     };
-    void refresh();
-    const timer = window.setInterval(refresh, (activeModule === "history" || infoOpen || activationOpen) ? 10000 : 60000);
-    return () => { cancelled = true; if (timer) window.clearInterval(timer); };
-  }, [bridge, profile, activeModule, legacyHistory, infoOpen, activationOpen]);
+    const groups = { lks: [] as string[], payslip: [] as string[], merge: [] as string[], pdf: [] as string[] };
+    for (const event of events) if (event.module !== "history") groups[event.module].push(event.message);
+    if (groups.lks.length) setLks(current => ({ ...current, logLines: append(current.logLines, "No run started yet.", groups.lks) }));
+    if (groups.payslip.length) setPayslip(current => ({ ...current, logLines: append(current.logLines, "No generation started yet.", groups.payslip) }));
+    if (groups.merge.length) setMerge(current => ({ ...current, logLines: append(current.logLines, "No merge started yet.", groups.merge) }));
+    if (groups.pdf.length) setPdf(current => ({ ...current, logLines: append(current.logLines, "No conversion started yet.", groups.pdf) }));
+  }
 
   function activateLaptop() {
     if (!bridge || syncStatus?.busy || !activationCode.trim()) return;
@@ -501,6 +514,19 @@ function App() {
   function handleBridgeEvent(rawPayload: string) {
     const payload = JSON.parse(rawPayload) as DesktopEvent & { eventId?: string };
     if (!acceptBridgeEvent(seenEventIds.current, payload.eventId)) return;
+    if (payload.type === "log") {
+      logBatch.current?.push(payload);
+      return;
+    }
+    // Finish pending log lines before a completion, failure, or next-run reset.
+    if (["runStarted", "runCompleted", "runFailed"].includes(payload.type)) logBatch.current?.flush();
+    if (payload.type === "snapshotLoaded") {
+      if (payload.requestId !== String(snapshotRequest.current)) return;
+      setSyncStatus(current => JSON.stringify(current) === JSON.stringify(payload.status) ? current : payload.status);
+      if (payload.history) setHistory(current => JSON.stringify(current) === JSON.stringify(payload.history) ? current : payload.history);
+      return;
+    }
+    if (payload.type === "snapshotFailed") return;
     if (payload.type === "runCompleted") setHistoryRevision((current) => current + 1);
 
     if (payload.type === "syncChanged") {
@@ -517,38 +543,6 @@ function App() {
 
     if (payload.type === "toast") {
       addToast(payload.level || "info", payload.message);
-      return;
-    }
-
-    if (payload.type === "log" && payload.module === "lks") {
-      setLks((current) => ({
-        ...current,
-        logLines: appendUniqueLog(current.logLines, "No run started yet.", payload.message),
-      }));
-      return;
-    }
-
-    if (payload.type === "log" && payload.module === "payslip") {
-      setPayslip((current) => ({
-        ...current,
-        logLines: appendUniqueLog(current.logLines, "No generation started yet.", payload.message),
-      }));
-      return;
-    }
-
-    if (payload.type === "log" && payload.module === "merge") {
-      setMerge((current) => ({
-        ...current,
-        logLines: appendUniqueLog(current.logLines, "No merge started yet.", payload.message),
-      }));
-      return;
-    }
-
-    if (payload.type === "log" && payload.module === "pdf") {
-      setPdf((current) => ({
-        ...current,
-        logLines: appendUniqueLog(current.logLines, "No conversion started yet.", payload.message),
-      }));
       return;
     }
 
@@ -669,6 +663,7 @@ function App() {
     }
 
     if (payload.type === "runFailed" && payload.module === "lks") {
+      setLksLogOpen(true);
       setLks((current) => ({
         ...current,
         running: false,
@@ -728,7 +723,9 @@ function App() {
         return;
       }
       if (kind === "lksInput") {
-        setLks((current) => ({ ...current, inputPath: selected }));
+        setLksNumbersOpen(false);
+        setLks((current) => ({ ...current, inputPath: selected,
+          outputPath: "", generatedInputPath: "", summary: null, trasByDate: {}, statusText: "Ready" }));
       }
       if (kind === "calc") {
         setPayslip((current) => ({ ...current, calcPath: selected }));
@@ -802,6 +799,7 @@ function App() {
       addToast("error", "Select the input Excel file first.");
       return;
     }
+    setLksNumbersOpen(false);
     setLks((current) => ({
       ...current,
       running: true,
@@ -902,39 +900,67 @@ function App() {
     () => buildMetricItems(lksSummarySchema, lks.summary),
     [lks.summary],
   );
+  const lksReviewCount = Number(lks.summary?.["Rows needing review"] ?? 0);
+  const lksProgress = /duplicate/i.test(lks.statusText) ? "Checking duplicate SOs"
+    : /image|attach/i.test(lks.statusText) ? "Adding images"
+    : /sav|excel|workbook|template/i.test(lks.statusText) ? "Creating the workbook"
+    : "Preparing your LKS";
   const payslipSummaryMetrics = useMemo(
     () => buildPayslipMetricItems(payslip.summary),
     [payslip.summary],
   );
 
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || document.querySelector('[role="dialog"]')) return;
+      if (event.key === "F1") {
+        event.preventDefault();
+        setInfoOpen(true);
+      }
+      if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "o") {
+        event.preventDefault();
+        if (!bridge || !profile || filePickerOpen.current) return;
+        const source = {
+          lks: { kind: "lksInput", running: lks.running },
+          payslip: { kind: "calc", running: payslip.running },
+          merge: { kind: "mergePrevious", running: merge.running },
+          pdf: { kind: "pdfInput", running: pdf.running },
+        } as const;
+        if (activeModule === "history" || source[activeModule].running) return;
+        filePickerOpen.current = true;
+        void browseFile(source[activeModule].kind).finally(() => { filePickerOpen.current = false; });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [bridge, profile, activeModule, lks.running, payslip.running, merge.running, pdf.running]);
+
   return (
     <>
       <div className="flex h-full bg-background">
-        <aside className="flex w-[232px] shrink-0 flex-col border-r border-border bg-card px-4 py-4">
+        <aside className="flex w-[200px] shrink-0 flex-col border-r border-border bg-card px-4 py-4">
           <div className="space-y-1">
-            <p className="eyebrow">TNB Workspace</p>
+            <p className="text-sm font-semibold tracking-tight">AutoLKS</p>
           </div>
 
           <Separator className="my-4" />
 
-          <nav className="space-y-2">
+          <nav aria-label="Workspace" className="space-y-1">
             {Object.entries(moduleMeta).filter(([key]) => profile && (key === "history" || (profile.features[key as FeatureKey]
               && !(access?.enforced && access.allowed && !access.features[key as FeatureKey])))).map(([key, value]) => (
               <button
                 key={key}
                 type="button"
+                aria-current={activeModule === key ? "page" : undefined}
                 onClick={() => setActiveModule(key as ModuleKey)}
                 className={cn(
-                  "w-full rounded-2xl border px-3.5 py-2.5 text-left transition-colors",
+                  "w-full rounded-md border px-3 py-2 text-left",
                   activeModule === key
-                    ? "border-primary/20 bg-accent text-foreground"
+                    ? "border-primary bg-primary text-primary-foreground"
                     : "border-transparent bg-transparent hover:bg-muted",
                 )}
               >
-                <div className="space-y-0.5">
-                  <p className="eyebrow">{value.label}</p>
-                  <p className="text-sm font-semibold">{value.title}</p>
-                </div>
+                <span className="text-sm font-medium">{value.title}</span>
               </button>
             ))}
           </nav>
@@ -947,9 +973,8 @@ function App() {
         <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-4 py-4 xl:px-5">
           <header className="mb-3 flex items-start justify-between gap-4">
             <div className="space-y-2">
-              <p className="eyebrow">{activeMeta.label}</p>
               <div className="space-y-1">
-                <h2 className="text-2xl font-semibold tracking-tight">{activeMeta.title}</h2>
+                <h2 className="text-xl font-semibold tracking-tight">{activeMeta.title}</h2>
                 <p className="max-w-3xl text-sm text-muted-foreground">{activeMeta.description}</p>
               </div>
             </div>
@@ -959,7 +984,7 @@ function App() {
                 size="icon"
                 onClick={() => setInfoOpen(true)}
                 aria-label="Information"
-                title="Information"
+                title="Information (F1)"
               >
                 i
               </Button>
@@ -968,7 +993,7 @@ function App() {
 
           {access?.enforced && activeModule !== "history" && (
             <div className={cn("mb-3 flex shrink-0 items-center justify-between gap-3 rounded-xl border px-3 py-2 text-xs",
-              access.allowed && access.days_remaining > 2 ? "border-border text-muted-foreground" : "border-amber-400 text-foreground")}>
+              access.allowed && access.days_remaining > 2 ? "border-border text-muted-foreground" : "border-foreground text-foreground")}>
               <span>{accessBlocked(activeModule as FeatureKey) && access.allowed ? "This module is not enabled for your vendor." : access.message}</span>
               <Button variant="secondary" onClick={() => setActiveModule("history")}>Usage &amp; sync</Button>
             </div>
@@ -976,110 +1001,92 @@ function App() {
 
           <div className="min-h-0 flex-1 overflow-hidden">
             {!profile ? <p className="text-sm text-muted-foreground">Complete installation setup to continue.</p> : activeModule === "lks" ? (
-              <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(420px,0.95fr)_minmax(480px,1.05fr)]">
+              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
-                      <CardTitle>Source Workbook</CardTitle>
-                      <CardDescription>Select the technician workbook and start the LKS run.</CardDescription>
+                      <CardTitle>1. Select your 3MS file</CardTitle>
+                      <CardDescription>Choose the Excel file downloaded from 3MS.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-3">
-                      <Field label="Input Excel file">
+                      <Field label="3MS Excel file">
                         <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
-                          <Input value={lks.inputPath} readOnly placeholder="Select the technician workbook" />
-                          <Button variant="secondary" onClick={() => browseFile("lksInput")} disabled={lks.running}>
-                            Browse
+                          <Input value={lks.inputPath} readOnly placeholder="No file selected" />
+                          <Button variant="secondary" title="Select workbook (Ctrl+O)" onClick={() => browseFile("lksInput")} disabled={lks.running}>
+                            Choose file
                           </Button>
                         </div>
                       </Field>
-                      <div className="flex flex-wrap gap-3">
-                        <Button onClick={startLksRun} disabled={lks.running || accessBlocked("lks")}>
-                          Run LKS Automation
-                        </Button>
-                      </div>
-                    </CardContent>
-                  </Card>
-
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
-                    <CardHeader>
-                      <div className="space-y-1">
-                        <CardTitle>Run Log</CardTitle>
-                        <CardDescription>Live activity messages from the Python workflow.</CardDescription>
-                      </div>
-                    </CardHeader>
-                    <CardContent className="min-h-0 flex-1">
-                      <ScrollArea className="h-full rounded-2xl border border-border bg-muted/40 p-3.5">
-                        <pre className="font-mono text-[13px] leading-6 text-slate-700 whitespace-pre-wrap">
-                          {lks.logLines.join("\n")}
-                        </pre>
-                      </ScrollArea>
                     </CardContent>
                   </Card>
 
                   <Card>
                     <CardHeader>
-                      <CardTitle>Output Actions</CardTitle>
-                      <CardDescription>Open the generated workbook, the raw processed input, or the result folder.</CardDescription>
+                      <CardTitle>2. Create your LKS</CardTitle>
+                      <CardDescription>Your original 3MS file will not be replaced.</CardDescription>
                     </CardHeader>
-                    <CardContent className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
-                      <Button
-                        variant="secondary"
-                        disabled={lks.running || !lks.outputPath}
-                        onClick={() => bridge?.openPath(lks.outputPath)}
-                      >
-                        Open LKS
+                    <CardContent className="space-y-3">
+                      <Button onClick={startLksRun} disabled={!lks.inputPath || lks.running || accessBlocked("lks")}>
+                        {lks.running ? "Creating LKS..." : "Create LKS"}
                       </Button>
-                      <Button
-                        variant="secondary"
-                        disabled={lks.running || !lks.generatedInputPath}
-                        onClick={() => bridge?.openPath(lks.generatedInputPath)}
-                      >
-                        Open Raw Data
-                      </Button>
-                      <Button
-                        variant="secondary"
-                        disabled={lks.running || !lks.outputPath}
-                        onClick={() => bridge?.openPath(directoryFromPath(lks.outputPath))}
-                      >
-                        Open Folder
-                      </Button>
+                      <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm text-muted-foreground">
+                        {lks.running ? <span aria-hidden="true" className="h-3 w-3 animate-spin rounded-full border-2 border-border border-t-foreground" /> : null}
+                        <span>{lks.running ? lksProgress : lks.outputPath ? "LKS ready. Open it on the right." : lks.statusText === "Failed" ? "Could not create LKS. View details below." : "Ready when you are."}</span>
+                      </div>
                     </CardContent>
+                  </Card>
+
+                  <Card className={cn("min-h-0 flex flex-col", lksLogOpen && "flex-1 overflow-hidden")}>
+                    <CardHeader>
+                      <button type="button" aria-expanded={lksLogOpen} aria-controls="lks-run-details"
+                        className="flex w-full items-center justify-between text-left text-sm font-medium"
+                        onClick={() => setLksLogOpen(open => !open)}>
+                        <span>Run log</span><span aria-hidden="true">{lksLogOpen ? "-" : "+"}</span>
+                      </button>
+                      {!lksLogOpen && <CardDescription>Show detailed processing messages.</CardDescription>}
+                    </CardHeader>
+                    {lksLogOpen && <CardContent id="lks-run-details" className="min-h-0 flex-1 pb-4"><RunLog lines={lks.logLines} /></CardContent>}
                   </Card>
                 </div>
 
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
                     <CardHeader>
-                      <CardTitle>Run Summary</CardTitle>
-                      <CardDescription>Key totals from the current LKS run.</CardDescription>
+                      <CardTitle>3. Review and open</CardTitle>
+                      <CardDescription>{lks.outputPath ? "Your LKS is ready. Check anything that needs attention before submitting." : "Your results will appear here after the LKS is created."}</CardDescription>
                     </CardHeader>
-                    <CardContent className="flex flex-1 flex-col gap-3">
-                      <MetricGrid items={lksSummaryMetrics} />
-                      {Object.keys(lks.trasByDate).length > 0 && (
-                        <div className="space-y-2.5 rounded-2xl border border-border bg-muted/40 p-3">
-                          <div>
-                            <p className="text-sm font-semibold">TRAS by date</p>
-                            <p className="text-sm text-muted-foreground">These rows were excluded from the LKS output.</p>
-                          </div>
-                          <div className="grid gap-1.5 md:grid-cols-2">
-                            {Object.entries(lks.trasByDate).map(([label, value]) => (
-                              <div
-                                key={label}
-                                className="flex items-center justify-between rounded-xl bg-background px-2.5 py-1.5"
-                              >
-                                <span className="text-xs text-muted-foreground">{label}</span>
-                                <span className="text-xs font-semibold">{value}</span>
-                              </div>
-                            ))}
+                    <CardContent className="min-h-0 flex flex-1 flex-col gap-3 overflow-hidden">
+                      {lks.outputPath ? <>
+                        <div className="rounded-md border border-border bg-muted/30 p-3">
+                          <p className="text-base font-semibold">LKS ready</p>
+                          <p className="mt-1 truncate text-xs text-muted-foreground" title={lks.outputPath}>{basename(lks.outputPath)}</p>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <Button onClick={() => bridge?.openPath(lks.outputPath)}>Open LKS</Button>
+                            <Button variant="secondary" disabled={!lks.generatedInputPath} onClick={() => bridge?.openPath(lks.generatedInputPath)}>Open raw data</Button>
+                            <Button variant="secondary" onClick={() => bridge?.openPath(directoryFromPath(lks.outputPath))}>Open folder</Button>
                           </div>
                         </div>
-                      )}
+                        <div className="rounded-md border border-border p-3 text-sm">
+                          <p className="font-medium">{lksReviewCount > 0 ? `${lksReviewCount} row${lksReviewCount === 1 ? "" : "s"} to review` : "No rows flagged for review"}</p>
+                          <p className="mt-1 text-muted-foreground">Open the LKS to check highlighted rows and missing images.</p>
+                        </div>
+                      </> : null}
+                      {lks.summary ? <div>
+                        <p className="mb-2 text-sm font-medium">At a glance</p>
+                        <MetricGrid items={lksSummaryMetrics.filter(item =>
+                          ["Processed SOs", "Duplicate SOs skipped", "Rows skipped for TRAS"].includes(item.key))} />
+                        <Button className="mt-3" variant="secondary" onClick={() => setLksNumbersOpen(true)}>
+                          View all counts{Object.keys(lks.trasByDate).length > 0 ? " and TRAS dates" : ""}
+                        </Button>
+                      </div> : <div className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">
+                        {lks.running ? "Creating your LKS. Results will appear here when it finishes." : "No LKS created yet. Select a 3MS file to get started."}
+                      </div>}
                     </CardContent>
                   </Card>
                 </div>
               </div>
             ) : activeModule === "payslip" ? (
-              <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(440px,1fr)_minmax(480px,1fr)]">
+              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
                     <CardHeader>
@@ -1201,7 +1208,7 @@ function App() {
                       <MetricGrid items={payslipSummaryMetrics} />
 
                       {payslip.summary && (
-                        <div className="space-y-3 rounded-2xl border border-border bg-muted/40 p-3.5">
+                        <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-3.5">
                           <div>
                             <p className="text-sm font-semibold">Generation details</p>
                             <p className="text-sm text-muted-foreground">
@@ -1254,17 +1261,13 @@ function App() {
                       </Button>
                     </CardHeader>
                     <CardContent className="min-h-0 flex-1">
-                      <ScrollArea className="h-full rounded-2xl border border-border bg-muted/40 p-3.5">
-                        <pre className="font-mono text-[13px] leading-6 text-slate-700 whitespace-pre-wrap">
-                          {payslip.logLines.join("\n")}
-                        </pre>
-                      </ScrollArea>
+                      <RunLog lines={payslip.logLines} />
                     </CardContent>
                   </Card>
                 </div>
               </div>
             ) : activeModule === "merge" ? (
-              <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(440px,1fr)_minmax(480px,1fr)]">
+              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
@@ -1304,11 +1307,7 @@ function App() {
                   <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
                     <CardHeader><CardTitle>Merge Log</CardTitle></CardHeader>
                     <CardContent className="min-h-0 flex-1">
-                      <ScrollArea className="h-full rounded-2xl border border-border bg-muted/40 p-3.5">
-                        <div className="space-y-2 text-sm text-foreground">
-                          {merge.logLines.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}
-                        </div>
-                      </ScrollArea>
+                      <RunLog lines={merge.logLines} />
                     </CardContent>
                   </Card>
                 </div>
@@ -1328,7 +1327,7 @@ function App() {
                     {merge.paths.length > 0 && (
                       <div className="space-y-2">
                         {merge.paths.map((path, index) => (
-                          <div key={path} className="flex min-w-0 items-center justify-between gap-3 rounded-2xl border border-border bg-muted/40 px-4 py-3">
+                          <div key={path} className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3">
                             <div className="min-w-0">
                               <p className="text-sm font-medium">{index === 0 ? "Combined LKS" : `Balance ${index}`}</p>
                               <p className="truncate text-xs text-muted-foreground" title={path}>{basename(path)}</p>
@@ -1342,7 +1341,7 @@ function App() {
                 </Card>
               </div>
             ) : activeModule === "pdf" ? (
-              <div className="grid h-full grid-cols-1 gap-3 xl:grid-cols-[minmax(420px,0.9fr)_minmax(480px,1.1fr)]">
+              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
@@ -1366,9 +1365,7 @@ function App() {
                   <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
                     <CardHeader><CardTitle>Conversion Log</CardTitle></CardHeader>
                     <CardContent className="min-h-0 flex-1">
-                      <ScrollArea className="h-full rounded-xl border border-border bg-muted/40 p-3.5">
-                        <div className="space-y-2 text-sm">{pdf.logLines.map((line, index) => <p key={`${index}-${line}`}>{line}</p>)}</div>
-                      </ScrollArea>
+                      <RunLog lines={pdf.logLines} />
                     </CardContent>
                   </Card>
                 </div>
@@ -1501,13 +1498,34 @@ function App() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={lksNumbersOpen} onOpenChange={setLksNumbersOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>LKS run counts</DialogTitle>
+            <DialogDescription>Full results from the latest LKS run.</DialogDescription>
+          </DialogHeader>
+          <MetricGrid items={lksSummaryMetrics} />
+          {Object.keys(lks.trasByDate).length > 0 && <div>
+            <p className="mb-1 text-sm font-medium">TRAS by date</p>
+            <p className="mb-2 text-xs text-muted-foreground">These rows were excluded from the LKS output.</p>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {Object.entries(lks.trasByDate).map(([label, value]) => (
+                <div key={label} className="flex items-center justify-between rounded-md border border-border px-3 py-2 text-sm">
+                  <span>{label}</span><span className="font-medium">{value}</span>
+                </div>
+              ))}
+            </div>
+          </div>}
+          <DialogFooter><Button onClick={() => setLksNumbersOpen(false)}>Done</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
         <DialogContent>
           <DialogHeader>
-            <p className="eyebrow">App Information</p>
-            <DialogTitle>Support and version details</DialogTitle>
+            <DialogTitle>App Information</DialogTitle>
             <DialogDescription>
-              Keep this dialog simple. Version and support details belong here, not in the main workspace header.
+              Version, installation and support.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-3">
@@ -1551,7 +1569,7 @@ function App() {
           <div
             key={toast.id}
             className={cn(
-              "w-[320px] rounded-2xl border bg-card px-4 py-3 shadow-panel",
+              "w-[320px] rounded-lg border bg-card px-4 py-3",
               toast.level === "error" && "border-destructive/20",
               toast.level === "success" && "border-success/20",
             )}
@@ -1584,7 +1602,7 @@ function MetricGrid({
   return (
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
       {items.map((item) => (
-        <div key={item.key} className="min-w-0 rounded-2xl border border-border bg-background px-3 py-2.5">
+        <div key={item.key} className="min-w-0 rounded-lg border border-border bg-background px-3 py-2.5">
           <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
             {item.label}
           </p>
@@ -1651,9 +1669,9 @@ function DetailRow({ label, value }: { label: string; value: string }) {
 
 function InfoRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded-[20px] border border-border bg-muted/40 px-4 py-3.5">
-      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">{label}</p>
-      <p className="mt-1 text-sm font-medium text-foreground">{value}</p>
+    <div className="grid grid-cols-[100px_minmax(0,1fr)] items-baseline gap-4 border-b border-border py-2 last:border-0">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="break-words text-sm text-foreground">{value}</p>
     </div>
   );
 }
@@ -1680,14 +1698,6 @@ function bridgeCall<T>(
 
 function trimPlaceholder(values: string[], placeholder: string) {
   return values.length === 1 && values[0] === placeholder ? [] : values;
-}
-
-function appendUniqueLog(values: string[], placeholder: string, nextLine: string) {
-  const base = trimPlaceholder(values, placeholder);
-  if (base[base.length - 1] === nextLine) {
-    return base;
-  }
-  return [...base, nextLine];
 }
 
 function basename(path: string) {

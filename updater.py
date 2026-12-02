@@ -8,7 +8,6 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
-from tkinter import Tk, messagebox
 
 import requests
 
@@ -142,6 +141,8 @@ def sync_requirements() -> None:
 
 
 def show_update_prompt(release: dict, local_version: str) -> bool:
+    from tkinter import messagebox
+
     title = "TNB LKS Automation Update"
     message = (
         f"Current version: {local_version}\n"
@@ -158,6 +159,8 @@ def launch_target(target: str) -> int:
 
 
 def check_and_apply_updates(interactive: bool, show_status: bool) -> bool:
+    from tkinter import messagebox
+
     local_version = get_local_version()
 
     try:
@@ -220,9 +223,37 @@ def check_and_apply_updates(interactive: bool, show_status: bool) -> bool:
     return True
 
 
+def wait_for_parent(pid: int, timeout_ms: int = 60000) -> None:
+    """Wait for the old Windows app to exit before touching its installed files."""
+    import ctypes
+    from ctypes import wintypes
+    if sys.platform != "win32" or pid <= 0:
+        raise RuntimeError("Invalid updater parent process.")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+    if not handle:
+        if ctypes.get_last_error() == 87:  # Process already exited.
+            return
+        raise RuntimeError("Cannot confirm that the app has closed. No update was installed.")
+    try:
+        if kernel.WaitForSingleObject(handle, timeout_ms) != 0:
+            raise RuntimeError("The app did not close in time. No update was installed.")
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def main() -> int:
+    from tkinter import Tk, messagebox
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--launch", default="", help="Script to launch after the update check.")
+    parser.add_argument("--wait-pid", type=int, help="Wait for this Windows app process before updating.")
     parser.add_argument(
         "--check-only",
         action="store_true",
@@ -232,6 +263,14 @@ def main() -> int:
 
     root = Tk()
     root.withdraw()
+
+    if args.wait_pid is not None:
+        try:
+            wait_for_parent(args.wait_pid)
+        except Exception as exc:
+            messagebox.showerror("Update postponed", str(exc))
+            root.destroy()
+            return 1
 
     check_and_apply_updates(
         interactive=True,
