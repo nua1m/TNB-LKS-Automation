@@ -5,27 +5,27 @@
 @layer base {
   :root {
     color-scheme: light;
-    --background: 0 0% 97%;
-    --foreground: 0 0% 11%;
+    --background: 220 14% 96%;
+    --foreground: 220 19% 15%;
     --card: 0 0% 100%;
-    --card-foreground: 0 0% 11%;
+    --card-foreground: 220 19% 15%;
     --popover: 0 0% 100%;
-    --popover-foreground: 0 0% 11%;
-    --primary: 0 0% 11%;
+    --popover-foreground: 220 19% 15%;
+    --primary: 221 83% 53%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 0 0% 95%;
-    --secondary-foreground: 0 0% 20%;
-    --muted: 0 0% 95%;
-    --muted-foreground: 0 0% 40%;
-    --accent: 0 0% 92%;
-    --accent-foreground: 0 0% 11%;
-    --destructive: 0 0% 20%;
+    --secondary: 214 95% 93%;
+    --secondary-foreground: 224 76% 40%;
+    --muted: 220 14% 96%;
+    --muted-foreground: 215 16% 40%;
+    --accent: 214 95% 93%;
+    --accent-foreground: 224 76% 40%;
+    --destructive: 0 65% 40%;
     --destructive-foreground: 0 0% 100%;
-    --success: 0 0% 20%;
+    --success: 148 55% 29%;
     --success-foreground: 0 0% 100%;
-    --border: 0 0% 85%;
-    --input: 0 0% 78%;
-    --ring: 0 0% 25%;
+    --border: 220 13% 91%;
+    --input: 220 13% 85%;
+    --ring: 217 91% 60%;
     --radius: 0.5rem;
   }
 
@@ -59,12 +59,12 @@
   ::-webkit-scrollbar { width: 10px; height: 10px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb {
-    background: #b8b8b8;
+    background: #c5c8ce;
     background-clip: padding-box;
     border: 3px solid transparent;
     border-radius: 8px;
   }
-  ::-webkit-scrollbar-thumb:hover { background-color: #888; }
+  ::-webkit-scrollbar-thumb:hover { background-color: #a4a9b1; }
   ::-webkit-scrollbar-corner { background: transparent; }
 
 }

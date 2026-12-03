@@ -1023,7 +1023,7 @@ function App() {
                 className={cn(
                   "w-full rounded-md border px-3 py-1.5 text-left lg:py-2",
                   activeModule === key
-                    ? "border-primary bg-primary text-primary-foreground"
+                    ? "border-primary/10 bg-accent text-accent-foreground"
                     : "border-transparent bg-transparent hover:bg-muted",
                 )}
               >
@@ -1037,7 +1037,7 @@ function App() {
             <button type="button" aria-current={activeModule === "account" ? "page" : undefined}
               onClick={() => setActiveModule("account")}
               className={cn("flex w-full items-center gap-2.5 rounded-md border px-3 py-1.5 text-left text-sm font-medium lg:py-2",
-                activeModule === "account" ? "border-primary bg-primary text-primary-foreground" : "border-transparent hover:bg-muted")}>
+                activeModule === "account" ? "border-primary/10 bg-accent text-accent-foreground" : "border-transparent hover:bg-muted")}>
               <svg aria-hidden="true" className="h-4 w-4 shrink-0" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
                 <circle cx="10" cy="6.5" r="3" />
                 <path d="M3.5 17c.3-3.1 2.7-5 6.5-5s6.2 1.9 6.5 5" strokeLinecap="round" />
@@ -1687,11 +1687,11 @@ function App() {
             key={toast.id}
             className={cn(
               "w-[320px] rounded-lg border bg-card px-4 py-3",
-              toast.level === "error" && "border-destructive/20",
-              toast.level === "success" && "border-success/20",
+              toast.level === "error" && "border-destructive/30 bg-red-50",
+              toast.level === "success" && "border-success/30 bg-emerald-50",
             )}
           >
-            <p className="text-sm font-semibold">
+            <p className={cn("text-sm font-semibold", toast.level === "error" && "text-destructive", toast.level === "success" && "text-success")}>
               {toast.level === "error" ? "Action failed" : toast.level === "success" ? "Done" : "Notice"}
             </p>
             <p className="mt-1 text-sm text-muted-foreground">{toast.message}</p>
