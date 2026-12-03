@@ -84,6 +84,7 @@ class WebLksWorker(QObject):
                     "lks", self.data_path.name, result["output_path"],
                     result.get("processed_so_ids", []), app_version=VERSION,
                     summary=result.get("summary"),
+                    tras_by_date=result.get("tras_by_date"),
                 )
                 result["usage"] = usage
                 self.log_message.emit(
@@ -921,7 +922,7 @@ class ModernShellWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"AutoLKS v{VERSION}")
         self.resize(1440, 960)
-        self.setMinimumSize(1180, 760)
+        self.setMinimumSize(620, 340)
 
         self.view = QWebEngineView(self)
         settings = self.view.settings()

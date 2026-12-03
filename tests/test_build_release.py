@@ -34,6 +34,7 @@ class ReleaseFilesTests(unittest.TestCase):
         self.assertFalse(any(name.endswith((".dpapi", ".sqlite3")) for name in names))
         self.assertNotIn("usage_sync.json", names)
         self.assertNotIn("usage_sync_task.json", names)
+        self.assertIn("web_ui/autolks-logo.svg", names)
 
         html = (build_release.PROJECT_ROOT / "web_ui/index.html").read_text(encoding="utf-8")
         expected_assets = {
@@ -49,6 +50,7 @@ class ReleaseFilesTests(unittest.TestCase):
                 self.assertIsNone(archive.testzip())
                 self.assertIn("sync_agent.py", archive.namelist())
                 self.assertIn("release_manifest.json", archive.namelist())
+                self.assertIn("web_ui/autolks-logo.svg", archive.namelist())
                 self.assertFalse(any(name.endswith((".dpapi", ".sqlite3")) for name in archive.namelist()))
 
 

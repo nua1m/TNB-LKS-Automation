@@ -34,7 +34,7 @@ The build script includes:
 - `requirements.txt`
 - `LKS Template (M).xlsm`
 - Python modules under `core/` and `ui/`
-- `web_ui/index.html` and only its referenced JavaScript/CSS bundles
+- `web_ui/index.html`, its referenced JavaScript/CSS bundles, and the sidebar wordmark SVG
 - `docs/RELEASE_PROCESS.md` and the three required payslip workbooks
 
 The build script excludes runtime and local-machine state such as:

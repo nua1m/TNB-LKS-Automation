@@ -67,20 +67,6 @@
   ::-webkit-scrollbar-thumb:hover { background-color: #888; }
   ::-webkit-scrollbar-corner { background: transparent; }
 
-  input[type="date"].calendar-input {
-    appearance: none;
-    -webkit-appearance: none;
-    min-width: 0;
-  }
-
-  input[type="date"].calendar-input::-webkit-datetime-edit {
-    padding: 0;
-  }
-
-  input[type="date"].calendar-input::-webkit-calendar-picker-indicator {
-    opacity: 0.72;
-    cursor: pointer;
-  }
 }
 
 @layer components {

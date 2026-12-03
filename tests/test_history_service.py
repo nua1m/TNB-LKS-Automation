@@ -69,27 +69,40 @@ class HistoryServiceTests(unittest.TestCase):
         self.record("lks", ["100"])
         with closing(sqlite3.connect(self.db_path)) as connection, connection:
             connection.execute("ALTER TABLE runs DROP COLUMN device_id")
+            connection.execute("ALTER TABLE runs DROP COLUMN tras_by_date_json")
         history = list_history(db_path=self.db_path)
         self.assertEqual(history["unique_sos"], 1)
         self.assertEqual(history["runs"][0]["device_id"], "")
         self.assertEqual(history["runs"][0]["vendor_id"], "unassigned")
+        self.assertIsNone(history["runs"][0]["tras_by_date"])
         self.assertEqual(self.record("lks", ["100"])["billable_sos"], 0)
 
     def test_lks_summary_is_local_and_does_not_enter_usage_event(self):
         self.record("lks", ["100"], vendor_id="vendor-a", device_id="device-a",
                     summary={"Processed SOs": 1, "Rows needing review": 2,
-                             "Execution time": "4.2s", "raw_so_ids": "SECRET-SO-123"})
+                             "Execution time": "4.2s", "raw_so_ids": "SECRET-SO-123"},
+                    tras_by_date={"01 Dec 2026": 2, "Unknown date": 1})
         run = list_history(db_path=self.db_path, vendor_id="vendor-a")["runs"][0]
         self.assertEqual(run["summary"], {"Processed SOs": 1, "Rows needing review": 2,
                                            "Execution time": "4.2s"})
+        self.assertEqual(run["tras_by_date"], {"01 Dec 2026": 2, "Unknown date": 1})
         with closing(sqlite3.connect(self.db_path)) as connection:
             payload = connection.execute("SELECT payload_json FROM usage_outbox").fetchone()[0]
         self.assertNotIn("summary", payload)
+        self.assertNotIn("tras_by_date", payload)
         self.assertNotIn("SECRET-SO-123", self.db_path.read_bytes().decode("latin1", errors="ignore"))
 
     def test_older_runs_have_no_saved_summary(self):
         self.record("lks", ["100"])
         self.assertIsNone(list_history(db_path=self.db_path)["runs"][0]["summary"])
+        self.assertIsNone(list_history(db_path=self.db_path)["runs"][0]["tras_by_date"])
+
+    def test_rejects_invalid_tras_dates_without_recording_run(self):
+        with self.assertRaises(ValueError):
+            self.record("lks", ["100"], tras_by_date={"SECRET-SO-123": 1})
+        with self.assertRaises(ValueError):
+            self.record("merge", tras_by_date={"01 Dec 2026": 1})
+        self.assertEqual(list_history(db_path=self.db_path)["total_runs"], 0)
 
     def test_other_tools_save_only_local_count_summaries(self):
         examples = {

@@ -280,6 +280,9 @@ and relaunches the app. Cancelling the update prompt also relaunches the app.
 The desktop shell uses locally bundled React/TypeScript inside PySide6's QtWebEngine,
 not a remotely hosted website. Excel/COM work remains on the laptop. The interface
 uses a neutral black-and-white palette, compact controls and Windows system fonts.
+The sidebar uses the supplied Canva wordmark as a bundled SVG. The app does not
+bundle the underlying font file. Check the Canva design's usage rights before
+commercial distribution.
 
 - `F1` opens App Information. `Ctrl+O` selects the current module's main workbook.
   Shortcuts do not open another picker while a dialog or that module's run is active.

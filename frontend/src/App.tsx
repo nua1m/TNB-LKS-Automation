@@ -26,6 +26,9 @@ import { acceptBridgeEvent } from "@/lib/bridge-events";
 import { createLogBatch } from "@/lib/log-batch";
 import { RunLog } from "@/components/run-log";
 import { MonthPicker } from "@/components/month-picker";
+import { AutoLKSLogo } from "@/components/autolks-logo";
+import { ActionPicker } from "@/components/action-picker";
+import { PaymentDatePicker } from "@/components/payment-date-picker";
 
 type ModuleKey = "lks" | "payslip" | "merge" | "pdf" | "history" | "account";
 type FeatureKey = Exclude<ModuleKey, "history" | "account">;
@@ -63,6 +66,7 @@ type HistoryData = {
     billable_sos: number;
     repeated_sos: number;
     summary?: Record<string, string | number> | null;
+    tras_by_date?: Record<string, number> | null;
     delivery_state?: "pending" | "acknowledged" | "not_queued" | "review";
     review_reason?: string | null;
   }>;
@@ -307,6 +311,8 @@ function App() {
   const seenEventIds = useRef(new Set<string>());
   const snapshotRequest = useRef(0);
   const snapshotSelection = useRef("");
+  const nextToastId = useRef(0);
+  const recentToasts = useRef(new Map<string, number>());
   const filePickerOpen = useRef(false);
   const logBatch = useRef<ReturnType<typeof createLogBatch<Extract<DesktopEvent, { type: "log" }>>> | null>(null);
   if (!logBatch.current) logBatch.current = createLogBatch(deliverLogs);
@@ -318,6 +324,8 @@ function App() {
   const [vendorId, setVendorId] = useState("");
   const [vendorName, setVendorName] = useState("");
   const [features, setFeatures] = useState<Record<FeatureKey, boolean>>({ lks: true, merge: true, pdf: true, payslip: false });
+  const [payslipMode, setPayslipMode] = useState<"workbook" | "lks">("workbook");
+  const [defaultCalcPath, setDefaultCalcPath] = useState("");
   const [legacyHistory, setLegacyHistory] = useState(false);
   const [activityType, setActivityType] = useState("all");
   const [activityMonth, setActivityMonth] = useState(() => {
@@ -335,6 +343,7 @@ function App() {
   const [toasts, setToasts] = useState<ToastState[]>([]);
   const [history, setHistory] = useState<HistoryData | null>(null);
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+  const [historyNumbersOpen, setHistoryNumbersOpen] = useState(false);
   const [historyRevision, setHistoryRevision] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncError, setSyncError] = useState("");
@@ -441,9 +450,9 @@ function App() {
               setVersion(initial.version || "0.0.0");
               setSupportEmail(initial.supportEmail || "syahmi@nuaim.my");
               setSupportPhone(initial.supportPhone || "+60 18 2605 390");
+              setDefaultCalcPath(initial.defaults.calcPath || "");
               setPayslip((current) => ({
                 ...current,
-                calcPath: initial.defaults.calcPath || "",
                 masterPath: initial.defaults.masterPath || "",
                 outputDir: initial.defaults.outputDir || "",
               }));
@@ -724,11 +733,23 @@ function App() {
   }
 
   function addToast(level: ToastState["level"], message: string) {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((current) => [...current, { id, level, message }]);
+    const now = Date.now();
+    const key = `${level}:${message}`;
+    if (now - (recentToasts.current.get(key) || 0) < 1500) return;
+    recentToasts.current.set(key, now);
+    for (const [entry, at] of recentToasts.current) if (now - at > 1500) recentToasts.current.delete(entry);
+    const id = ++nextToastId.current;
+    setToasts((current) => {
+      const next = [...current, { id, level, message }];
+      if (next.length > 2) {
+        const replace = next.findIndex((toast) => toast.level !== "error");
+        next.splice(replace < 0 ? 0 : replace, 1);
+      }
+      return next;
+    });
     window.setTimeout(() => {
       setToasts((current) => current.filter((toast) => toast.id !== id));
-    }, 4200);
+    }, level === "error" ? 10000 : 4200);
   }
 
   async function browseFile(kind: "lksInput" | "calc" | "master" | "mergePrevious" | "mergeNew" | "pdfInput") {
@@ -837,8 +858,13 @@ function App() {
       addToast("error", "Desktop bridge not ready.");
       return;
     }
-    if (!payslip.calcPath.trim()) {
-      addToast("error", "Select the calculation workbook.");
+    const calcPath = payslipMode === "lks" ? defaultCalcPath : payslip.calcPath.trim();
+    if (!calcPath) {
+      addToast("error", payslipMode === "lks" ? "The bundled calculation template is missing. Contact support." : "Select the calculation workbook.");
+      return;
+    }
+    if (payslipMode === "lks" && payslip.lksPaths.length === 0) {
+      addToast("error", "Add at least one LKS file.");
       return;
     }
     if (!payslip.masterPath.trim()) {
@@ -863,12 +889,12 @@ function App() {
 
     bridge.startPayslip(
       JSON.stringify({
-        calcPath: payslip.calcPath.trim(),
+        calcPath,
         masterPath: payslip.masterPath.trim(),
         outputDir: payslip.outputDir.trim(),
         salaryMonth: payslip.salaryMonth.trim(),
         paymentDate: payslip.paymentDate.trim(),
-        lksPaths: payslip.lksPaths,
+        lksPaths: payslipMode === "lks" ? payslip.lksPaths : [],
       }),
     );
   }
@@ -932,6 +958,16 @@ function App() {
     (history?.runs || []).filter(run => activityType === "all" || run.operation === activityType),
   [history?.runs, activityType]);
   const selectedRun = filteredRuns.find(run => run.id === expandedRunId) || filteredRuns[0];
+  const selectedRunMetrics = selectedRun?.summary
+    ? Object.entries(selectedRun.summary).map(([key, value]) => ({ key, label: key, value: String(value) }))
+    : selectedRun?.operation === "lks" ? [
+      { key: "processed", label: "SOs in this run", value: String(selectedRun.processed_sos) },
+      { key: "new", label: "New on this laptop", value: String(selectedRun.billable_sos) },
+      { key: "repeated", label: "Seen before here", value: String(selectedRun.repeated_sos) },
+    ] : [];
+  const selectedRunAtGlance = selectedRun?.operation === "lks" && selectedRun?.summary
+    ? selectedRunMetrics.filter(item => ["Processed SOs", "Duplicate SOs skipped", "Rows needing review"].includes(item.key))
+    : selectedRunMetrics.slice(0, 3);
   const groupedRuns = useMemo(() => {
     const groups = new Map<string, HistoryData["runs"]>();
     for (const run of filteredRuns) {
@@ -971,12 +1007,10 @@ function App() {
   return (
     <>
       <div className="flex h-full bg-background">
-        <aside className="flex w-[200px] shrink-0 flex-col border-r border-border bg-card px-4 py-4">
-          <div className="space-y-1">
-            <p className="text-sm font-semibold tracking-tight">AutoLKS</p>
-          </div>
+        <aside className="flex w-[156px] shrink-0 flex-col overflow-y-auto border-r border-border bg-card px-3 py-3 lg:w-[200px] lg:px-4 lg:py-4">
+          <AutoLKSLogo />
 
-          <Separator className="my-4" />
+          <Separator className="my-3 lg:my-4" />
 
           <nav aria-label="Workspace" className="space-y-1">
             {Object.entries(moduleMeta).filter(([key]) => profile && key !== "account" && (key === "history" || (profile.features[key as FeatureKey]
@@ -987,7 +1021,7 @@ function App() {
                 aria-current={activeModule === key ? "page" : undefined}
                 onClick={() => setActiveModule(key as ModuleKey)}
                 className={cn(
-                  "w-full rounded-md border px-3 py-2 text-left",
+                  "w-full rounded-md border px-3 py-1.5 text-left lg:py-2",
                   activeModule === key
                     ? "border-primary bg-primary text-primary-foreground"
                     : "border-transparent bg-transparent hover:bg-muted",
@@ -1002,15 +1036,18 @@ function App() {
             <Separator className="my-3" />
             <button type="button" aria-current={activeModule === "account" ? "page" : undefined}
               onClick={() => setActiveModule("account")}
-              className={cn("w-full rounded-md border px-3 py-2 text-left text-sm font-medium",
+              className={cn("flex w-full items-center gap-2.5 rounded-md border px-3 py-1.5 text-left text-sm font-medium lg:py-2",
                 activeModule === "account" ? "border-primary bg-primary text-primary-foreground" : "border-transparent hover:bg-muted")}>
+              <svg aria-hidden="true" className="h-4 w-4 shrink-0" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6">
+                <circle cx="10" cy="6.5" r="3" />
+                <path d="M3.5 17c.3-3.1 2.7-5 6.5-5s6.2 1.9 6.5 5" strokeLinecap="round" />
+              </svg>
               Account
             </button>
-            <p className="text-xs text-muted-foreground">Version {version}</p>
           </div>
         </aside>
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-4 py-4 xl:px-5">
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden px-3 py-3 lg:px-4 lg:py-4 xl:px-5">
           <header className="mb-3 flex items-start justify-between gap-4">
             <div className="space-y-2">
               <div className="space-y-1">
@@ -1039,9 +1076,9 @@ function App() {
             </div>
           )}
 
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto lg:overflow-hidden">
             {!profile ? <p className="text-sm text-muted-foreground">Complete installation setup to continue.</p> : activeModule === "lks" ? (
-              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
+              <div className="grid grid-cols-1 gap-3 lg:h-full lg:grid-cols-[minmax(0,0.95fr)_minmax(0,1.05fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
@@ -1076,7 +1113,7 @@ function App() {
                     </CardContent>
                   </Card>
 
-                  <Card className={cn("min-h-0 flex flex-col", lksLogOpen && "flex-1 overflow-hidden")}>
+                  <Card className={cn("min-h-0 flex flex-col", lksLogOpen && "min-h-[180px] flex-1 overflow-hidden lg:min-h-0")}>
                     <CardHeader>
                       <button type="button" aria-expanded={lksLogOpen} aria-controls="lks-run-details"
                         className="flex w-full items-center justify-between text-left text-sm font-medium"
@@ -1090,12 +1127,12 @@ function App() {
                 </div>
 
                 <div className="flex min-h-0 flex-col gap-3">
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
+                  <Card className="flex min-h-[180px] flex-1 flex-col overflow-hidden lg:min-h-0">
                     <CardHeader>
                       <CardTitle>3. Review and open</CardTitle>
                       <CardDescription>{lks.outputPath ? "Your LKS is ready. Check anything that needs attention before submitting." : "Your results will appear here after the LKS is created."}</CardDescription>
                     </CardHeader>
-                    <CardContent className="min-h-0 flex flex-1 flex-col gap-3 overflow-hidden">
+                    <CardContent className="min-h-0 flex flex-1 flex-col gap-3 overflow-auto lg:overflow-hidden">
                       {lks.outputPath ? <>
                         <div className="rounded-md border border-border bg-muted/30 p-3">
                           <p className="text-base font-semibold">LKS ready</p>
@@ -1126,65 +1163,48 @@ function App() {
                 </div>
               </div>
             ) : activeModule === "payslip" ? (
-              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+              <div className="grid grid-cols-1 gap-3 lg:h-full lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
                 <div className="flex min-h-0 flex-col gap-3">
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
+                  <Card className="min-h-0 flex flex-1 flex-col overflow-y-auto">
                     <CardHeader>
                       <CardTitle>1. Choose your source files</CardTitle>
-                      <CardDescription>Use a filled calculation file, or add LKS files to calculate automatically.</CardDescription>
+                      <CardDescription>Choose how to prepare the salary figures.</CardDescription>
                     </CardHeader>
                     <CardContent className="space-y-3">
-                      <Field label="Calculation workbook">
+                      <div role="group" aria-label="Payslip source" className="grid grid-cols-2 gap-1 rounded-lg border border-border bg-muted/40 p-1">
+                        <button type="button" aria-pressed={payslipMode === "workbook"} disabled={payslip.running}
+                          onClick={() => { setPayslipMode("workbook"); setPayslip(current => ({ ...current, summary: null, lastOutputDir: "" })); }}
+                          className={cn("min-h-9 rounded-md px-2 py-1 text-xs font-medium leading-tight hover:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50", payslipMode === "workbook" && "border border-border bg-card")}>Use calculation workbook</button>
+                        <button type="button" aria-pressed={payslipMode === "lks"} disabled={payslip.running}
+                          onClick={() => { setPayslipMode("lks"); setPayslip(current => ({ ...current, summary: null, lastOutputDir: "" })); }}
+                          className={cn("min-h-9 rounded-md px-2 py-1 text-xs font-medium leading-tight hover:bg-card focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50", payslipMode === "lks" && "border border-border bg-card")}>Calculate from LKS</button>
+                      </div>
+                      <p className="text-xs text-muted-foreground">{payslipMode === "workbook" ? "Use salary figures already entered in a calculation workbook." : "Select LKS files. The app will fill its bundled calculation template."}</p>
+
+                      {payslipMode === "workbook" ? <Field label="Filled calculation workbook">
                         <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
                           <Input value={payslip.calcPath} readOnly placeholder="Select the filled TNB calculation workbook" />
                           <Button variant="secondary" onClick={() => browseFile("calc")} disabled={payslip.running}>
                             Browse
                           </Button>
                         </div>
-                      </Field>
+                      </Field> : <Field label="LKS files">
+                        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
+                          <Input value={payslip.lksPaths.length === 0 ? "" : payslip.lksPaths.length === 1 ? payslip.lksPaths[0] : `${payslip.lksPaths.length} files selected`}
+                            readOnly placeholder="No LKS files selected" />
+                          <Button variant="secondary" onClick={browsePayslipLksFiles} disabled={payslip.running}>Add files</Button>
+                        </div>
+                        {payslip.lksPaths.length > 0 && <div className="mt-2 flex flex-wrap gap-2">
+                          {payslip.lksPaths.map(value => <Badge key={value} variant="secondary" className="max-w-full truncate px-3 py-1.5 text-xs">{basename(value)}</Badge>)}
+                        </div>}
+                        {payslip.lksPaths.length > 0 && <Button variant="ghost" className="mt-1" onClick={() => setPayslip(current => ({ ...current, lksPaths: [], summary: null, lastOutputDir: "" }))} disabled={payslip.running}>Clear LKS files</Button>}
+                      </Field>}
 
                       <Field label="Worker master file">
                         <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
                           <Input value={payslip.masterPath} readOnly placeholder="Select the worker master workbook" />
                           <Button variant="secondary" onClick={() => browseFile("master")} disabled={payslip.running}>
                             Browse
-                          </Button>
-                        </div>
-                      </Field>
-
-                      <Field label="LKS files (optional, for automatic calculation)">
-                        <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-3">
-                          <Input
-                            value={
-                              payslip.lksPaths.length === 0
-                                ? ""
-                                : payslip.lksPaths.length === 1
-                                  ? payslip.lksPaths[0]
-                                  : `${payslip.lksPaths.length} files selected`
-                            }
-                            readOnly
-                            placeholder="No LKS files selected"
-                          />
-                          <Button variant="secondary" onClick={browsePayslipLksFiles} disabled={payslip.running}>
-                            Add Files
-                          </Button>
-                        </div>
-                        {payslip.lksPaths.length > 0 && (
-                          <div className="mt-2 flex flex-wrap gap-2">
-                            {payslip.lksPaths.map((value) => (
-                              <Badge key={value} variant="secondary" className="max-w-full truncate px-3 py-1.5 text-xs">
-                                {basename(value)}
-                              </Badge>
-                            ))}
-                          </div>
-                        )}
-                        <div className="mt-2">
-                          <Button
-                            variant="ghost"
-                            onClick={() => setPayslip((current) => ({ ...current, lksPaths: [], summary: null, lastOutputDir: "" }))}
-                            disabled={payslip.running || payslip.lksPaths.length === 0}
-                          >
-                            Clear LKS Files
                           </Button>
                         </div>
                       </Field>
@@ -1201,15 +1221,8 @@ function App() {
                           />
                         </Field>
                         <Field label="Payment date">
-                          <Input
-                            type="date"
-                            className="calendar-input"
-                            value={payslip.paymentDate}
-                            onChange={(event) =>
-                              setPayslip((current) => ({ ...current, paymentDate: event.target.value, summary: null, lastOutputDir: "" }))
-                            }
-                            disabled={payslip.running}
-                          />
+                          <PaymentDatePicker value={payslip.paymentDate} disabled={payslip.running}
+                            onChange={date => setPayslip(current => ({ ...current, paymentDate: date, summary: null, lastOutputDir: "" }))} />
                         </Field>
                       </div>
 
@@ -1241,7 +1254,7 @@ function App() {
                 </div>
 
                 <div className="flex min-h-0 flex-col gap-3">
-                  <Card className="min-h-0 flex flex-1 flex-col overflow-hidden">
+                  <Card className="flex min-h-[180px] flex-1 flex-col overflow-hidden lg:min-h-0">
                     <CardHeader>
                       <CardTitle>3. Review your payslips</CardTitle>
                       <CardDescription>{payslip.summary ? "Your files are ready. Check warnings before sharing." : "Results will appear here after generation."}</CardDescription>
@@ -1298,7 +1311,7 @@ function App() {
                 </div>
               </div>
             ) : activeModule === "merge" ? (
-              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+              <div className={cn("grid grid-cols-1 gap-3 lg:h-full", merge.paths.length ? "lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]" : "lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,0.6fr)]")}>
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
@@ -1337,9 +1350,9 @@ function App() {
                       <p role="status" className="text-xs text-muted-foreground">{merge.running ? "Combining files and preserving source backups..." : merge.paths.length ? "Combined files ready on the right." : "Ready when both files and an output folder are selected."}</p>
                     </CardContent>
                   </Card>
-                  <LogCard open={mergeLogOpen} onToggle={() => setMergeLogOpen(value => !value)} lines={merge.logLines} />
                 </div>
-                <Card className="min-h-0 flex flex-col overflow-hidden">
+                <div className="flex min-h-0 flex-col gap-3">
+                  <Card className={cn("min-h-0 flex flex-col overflow-hidden", merge.paths.length ? "min-h-[180px] flex-1 lg:min-h-0" : "shrink-0")}>
                   <CardHeader>
                     <CardTitle>3. Review and open</CardTitle>
                     <CardDescription>{merge.paths.length ? "Your combined files and backups are ready." : "Results will appear here after combining."}</CardDescription>
@@ -1370,10 +1383,12 @@ function App() {
                       </div>
                     )}
                   </CardContent>
-                </Card>
+                  </Card>
+                  <LogCard open={mergeLogOpen} onToggle={() => setMergeLogOpen(value => !value)} lines={merge.logLines} />
+                </div>
               </div>
             ) : activeModule === "pdf" ? (
-              <div className="grid h-full grid-cols-1 gap-3 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+              <div className={cn("grid grid-cols-1 gap-3 lg:h-full", pdf.result ? "lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]" : "lg:grid-cols-[minmax(0,1.4fr)_minmax(280px,0.6fr)]")}>
                 <div className="flex min-h-0 flex-col gap-3">
                   <Card>
                     <CardHeader>
@@ -1398,7 +1413,7 @@ function App() {
                   </Card>
                   <LogCard open={pdfLogOpen} onToggle={() => setPdfLogOpen(value => !value)} lines={pdf.logLines} />
                 </div>
-                <Card className="flex min-h-0 flex-col overflow-hidden">
+                <Card className={cn("flex min-h-0 flex-col overflow-hidden", pdf.result ? "min-h-[180px] lg:min-h-0" : "self-start")}>
                   <CardHeader>
                     <CardTitle>3. Review and open</CardTitle>
                     <CardDescription>{pdf.result ? "Your PDFs are ready for upload." : "Results will appear here after conversion."}</CardDescription>
@@ -1428,7 +1443,7 @@ function App() {
                 </Card>
               </div>
             ) : activeModule === "history" ? (
-              <Card className="flex h-full min-h-0 flex-col overflow-hidden">
+              <Card className="flex min-h-[600px] flex-col overflow-hidden lg:h-full lg:min-h-0">
                 <CardHeader className="shrink-0 flex-row items-center justify-between gap-3 space-y-0 border-b border-border py-4">
                   <div className="min-w-0">
                     <CardTitle>Run history</CardTitle>
@@ -1439,13 +1454,7 @@ function App() {
                 <CardContent className="flex min-h-0 flex-1 flex-col gap-3 p-4">
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <MonthPicker value={activityMonth} onChange={month => { setActivityMonth(month); setHistory(null); setExpandedRunId(null); }} />
-                    <div className="relative w-[150px]">
-                      <select aria-label="Activity type" value={activityType} onChange={event => { setActivityType(event.target.value); setExpandedRunId(null); }}
-                        className="h-9 w-full appearance-none rounded-md border border-input bg-card px-3 pr-9 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
-                        <option value="all">All actions</option><option value="lks">Create LKS</option><option value="payslip">Payslips</option><option value="merge">Combine LKS</option><option value="pdf">Export PDFs</option>
-                      </select>
-                      <svg aria-hidden="true" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"><path d="m5 7.5 5 5 5-5" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                    </div>
+                    <ActionPicker value={activityType} onChange={action => { setActivityType(action); setExpandedRunId(null); }} />
                     {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); setExpandedRunId(null); }} />Include older unassigned runs</label>}
                   </div>
                   {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
@@ -1454,8 +1463,8 @@ function App() {
                     <div className="px-4 py-3"><p className="text-xs text-muted-foreground">New SOs this month</p><p className="mt-1 text-xl font-semibold tabular-nums">{history?.unique_sos ?? "--"}</p></div>
                   </div>
                   {legacyHistory && <p className="shrink-0 text-xs text-muted-foreground">Older unassigned runs appear in the list but are not included in these totals.</p>}
-                  <div className="grid min-h-0 flex-1 grid-cols-[minmax(240px,42%)_minmax(0,1fr)] overflow-hidden rounded-lg border border-border">
-                    <div className="flex min-h-0 flex-col border-r border-border">
+                  <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(180px,1fr)_minmax(200px,1fr)] overflow-hidden rounded-lg border border-border lg:grid-cols-[minmax(240px,42%)_minmax(0,1fr)] lg:grid-rows-1">
+                    <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r">
                       <div className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
                         {filteredRuns.length} {filteredRuns.length === 1 ? "result" : "results"}{history && history.total_runs > history.runs.length ? ` | latest ${history.runs.length} runs loaded` : ""}
                       </div>
@@ -1486,16 +1495,14 @@ function App() {
                         </div>
                         <ScrollArea className="min-h-0 flex-1">
                           <div className="p-5">
-                            <h4 className="mb-3 text-sm font-semibold">Run summary</h4>
-                            {selectedRun.summary ? <MetricGrid items={Object.entries(selectedRun.summary).map(([key, value]) => ({ key, label: key, value: String(value) }))} /> :
-                              selectedRun.operation === "lks" ? <>
-                                <p className="mb-3 text-xs text-muted-foreground">A full summary was not saved for this older run. These local counts are still available:</p>
-                                <MetricGrid items={[
-                                  { key: "processed", label: "SOs in this run", value: String(selectedRun.processed_sos) },
-                                  { key: "new", label: "New on this laptop", value: String(selectedRun.billable_sos) },
-                                  { key: "repeated", label: "Seen before here", value: String(selectedRun.repeated_sos) },
-                                ]} />
-                              </> : <p className="text-xs text-muted-foreground">This older run has no saved summary. Open its result to see the files.</p>}
+                            <h4 className="mb-3 text-sm font-semibold">At a glance</h4>
+                            {selectedRunAtGlance.length > 0 ? <>
+                              {!selectedRun.summary && <p className="mb-3 text-xs text-muted-foreground">A full summary was not saved for this older run. These local counts are still available:</p>}
+                              <MetricGrid items={selectedRunAtGlance} />
+                              <Button className="mt-3" variant="secondary" onClick={() => setHistoryNumbersOpen(true)}>
+                                View all counts{selectedRun.tras_by_date && Object.keys(selectedRun.tras_by_date).length > 0 ? " and TRAS dates" : ""}
+                              </Button>
+                            </> : <p className="text-xs text-muted-foreground">This older run has no saved summary. Open its result to see the files.</p>}
                             {selectedRun.delivery_state === "review" && <p className="mt-4 text-xs text-destructive">Sync needs attention: {selectedRun.review_reason || "Contact support. This run remains saved locally."}</p>}
                             <p className="mt-4 border-t border-border pt-3 text-xs text-muted-foreground">Local counts only. This is not a bill.</p>
                           </div>
@@ -1506,7 +1513,7 @@ function App() {
                 </CardContent>
               </Card>
             ) : (
-              <Card className="flex h-full min-h-0 flex-col overflow-hidden">
+              <Card className="flex min-h-0 flex-col overflow-hidden lg:h-full">
                 <CardHeader><CardTitle>Connection &amp; access</CardTitle><CardDescription>{profile?.vendor_name || "This laptop"}</CardDescription></CardHeader>
                 <CardContent className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto">
                   <div className="shrink-0 rounded-xl border border-border bg-muted/20 p-3">
@@ -1607,6 +1614,29 @@ function App() {
         </DialogContent>
       </Dialog>
 
+      <Dialog open={historyNumbersOpen} onOpenChange={setHistoryNumbersOpen}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Run counts</DialogTitle>
+            <DialogDescription>{selectedRun?.source_label || "Past run"}</DialogDescription>
+          </DialogHeader>
+          {!selectedRun?.summary && <p className="text-xs text-muted-foreground">A full summary was not saved for this older run.</p>}
+          <MetricGrid items={selectedRunMetrics} />
+          {selectedRun?.tras_by_date && Object.keys(selectedRun.tras_by_date).length > 0 && <div>
+            <p className="mb-2 text-sm font-medium">TRAS by date</p>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {Object.entries(selectedRun.tras_by_date).map(([label, value]) => (
+                <div key={label} className="flex items-center justify-between rounded-md border border-border px-3 py-2 text-sm">
+                  <span>{label}</span><span className="font-medium">{value}</span>
+                </div>
+              ))}
+            </div>
+          </div>}
+          {selectedRun?.operation === "lks" && !selectedRun.tras_by_date && <p className="text-xs text-muted-foreground">TRAS dates were not saved for this older run.</p>}
+          <DialogFooter><Button onClick={() => setHistoryNumbersOpen(false)}>Done</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={infoOpen} onOpenChange={setInfoOpen}>
         <DialogContent>
           <DialogHeader>
@@ -1653,7 +1683,7 @@ function App() {
 
       {createPortal(<div className="pointer-events-none fixed bottom-6 right-6 z-[60] flex flex-col gap-3" role="status" aria-live="polite">
         {toasts.map((toast) => (
-          <div
+          <div role={toast.level === "error" ? "alert" : undefined}
             key={toast.id}
             className={cn(
               "w-[320px] rounded-lg border bg-card px-4 py-3",
@@ -1682,7 +1712,7 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 }
 
 function LogCard({ open, onToggle, lines }: { open: boolean; onToggle: () => void; lines: string[] }) {
-  return <Card className={cn("min-h-0 flex flex-col", open && "flex-1 overflow-hidden")}>
+  return <Card className={cn("min-h-0 flex flex-col", open && "min-h-[180px] flex-1 overflow-hidden lg:min-h-0")}>
     <CardHeader>
       <button type="button" aria-expanded={open} onClick={onToggle}
         className="flex w-full items-center justify-between text-left text-sm font-medium">

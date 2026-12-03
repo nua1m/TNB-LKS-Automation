@@ -84,6 +84,8 @@ def _initialize_schema(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE runs ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
     if "summary_json" not in columns:
         connection.execute("ALTER TABLE runs ADD COLUMN summary_json TEXT")
+    if "tras_by_date_json" not in columns:
+        connection.execute("ALTER TABLE runs ADD COLUMN tras_by_date_json TEXT")
     outbox_columns = {row[1] for row in connection.execute("PRAGMA table_info(usage_outbox)")}
     if "review_reason" not in outbox_columns:
         connection.execute("ALTER TABLE usage_outbox ADD COLUMN review_reason TEXT")
@@ -101,6 +103,7 @@ def record_run(
     app_version: str = "",
     run_id: str | None = None,
     summary: dict | None = None,
+    tras_by_date: dict | None = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict:
     """Record one completed run; repeated SOs do not add to usage."""
@@ -120,6 +123,14 @@ def record_run(
             raise ValueError("Run summary must contain counts and short text only.")
         if len(json.dumps(summary)) > 2048:
             raise ValueError("Run summary is too large.")
+    if tras_by_date is not None:
+        if operation != "lks" or not isinstance(tras_by_date, dict):
+            raise ValueError("TRAS dates are only supported for LKS runs.")
+        if any(not isinstance(date, str) or not (date == "Unknown date" or re.fullmatch(r"\d{2} [A-Z][a-z]{2} \d{4}", date))
+               or type(count) is not int or count < 0 for date, count in tras_by_date.items()):
+            raise ValueError("Invalid TRAS date counts.")
+        if len(tras_by_date) > 500 or len(json.dumps(tras_by_date)) > 16000:
+            raise ValueError("TRAS date counts are too large.")
 
     with closing(_connect(Path(db_path))) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -153,12 +164,13 @@ def record_run(
         connection.execute(
             """INSERT INTO runs
                (id, created_at, vendor_id, operation, source_label, output_path,
-                processed_sos, billable_sos, repeated_sos, app_version, device_id, summary_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                processed_sos, billable_sos, repeated_sos, app_version, device_id, summary_json, tras_by_date_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 run_id, created_at, vendor_id, operation,
                 source_label, output_path, len(unique_sos), billable, existing, app_version, device_id,
                 json.dumps(summary) if summary is not None else None,
+                json.dumps(tras_by_date) if tras_by_date is not None else None,
             ),
         )
         connection.executemany(
@@ -215,7 +227,7 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100,
                       processed_sos, billable_sos, repeated_sos, app_version, device_id,
                       COALESCE((SELECT CASE WHEN review_reason IS NOT NULL THEN 'review' ELSE state END
                                 FROM usage_outbox WHERE event_id = runs.id), 'not_queued'),
-                      (SELECT review_reason FROM usage_outbox WHERE event_id = runs.id), summary_json
+                      (SELECT review_reason FROM usage_outbox WHERE event_id = runs.id), summary_json, tras_by_date_json
                FROM runs""" + where + " ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (*parameters, limit),
         ).fetchall()
@@ -232,14 +244,22 @@ def list_history(*, db_path: Path = DEFAULT_DB_PATH, limit: int = 100,
             + vendor_where + (" AND" if vendor_where else " WHERE") + " usage_outbox.state = 'pending' AND review_reason IS NOT NULL",
             vendor_parameters,
         ).fetchone()[0]
+    run_columns = (
+        "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
+        "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id",
+        "delivery_state", "review_reason",
+    )
+    runs = []
+    for row in rows:
+        run = dict(zip(run_columns, row[:len(run_columns)]))
+        run["summary"] = json.loads(row[-2]) if row[-2] else None
+        run["tras_by_date"] = json.loads(row[-1]) if row[-1] else None
+        runs.append(run)
     return {
         "total_runs": totals[0],
         "unique_sos": totals[1],
         "pending_events": pending,
         "review_events": review,
         "legacy_runs": legacy_count,
-        "runs": [dict(zip((
-            "id", "created_at", "vendor_id", "operation", "source_label", "output_path",
-            "processed_sos", "billable_sos", "repeated_sos", "app_version", "device_id", "delivery_state", "review_reason", "summary",
-        ), row[:-1] + (json.loads(row[-1]) if row[-1] else None,))) for row in rows],
+        "runs": runs,
     }

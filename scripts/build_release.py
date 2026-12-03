@@ -33,6 +33,7 @@ INCLUDE_FILES = [
     "docs/Auto-Payslip/CONSTRUCTION TEAM BSG.xlsx",
     "docs/Auto-Payslip/Masburan Salary Template.xlsx",
     "web_ui/index.html",
+    "web_ui/autolks-logo.svg",
 ]
 
 PYTHON_PATTERNS = [
