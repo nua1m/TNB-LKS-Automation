@@ -355,6 +355,11 @@ async function main() {
     });
     assert.ok(await page.getByRole("status").last().locator(":scope > div").count() <= 2, "At most two notices remain visible");
     await page.getByRole("alert").getByText("Important failure").waitFor();
+    await page.evaluate(() => window.__emitDesktop({ type: "runFailed", module: "lks", message: "Synthetic workbook error" }));
+    const failure = page.getByRole("dialog");
+    await failure.getByText("Synthetic workbook error", { exact: true }).waitFor();
+    await failure.getByRole("button", { name: "Contact support" }).click();
+    await page.getByRole("dialog").getByText("App Information", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log(`Sync UI smoke passed. Screenshots: ${artifacts}`);
   } finally {

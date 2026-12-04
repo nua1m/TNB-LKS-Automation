@@ -624,10 +624,10 @@ class Bridge(QObject):
     @Slot(str)
     def openPath(self, target: str) -> None:
         if not target or not Path(target).exists():
-            self._emit({"type": "toast", "level": "error", "message": "The selected file or folder could not be found."})
+            self._emit({"type": "toast", "level": "error", "message": "This file or folder is no longer at its saved location. It may have been moved or deleted. Find it in File Explorer, or generate a new result."})
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(target)):
-            self._emit({"type": "toast", "level": "error", "message": f"Could not open: {target}"})
+            self._emit({"type": "toast", "level": "error", "message": f"Windows could not open this file or folder. Try opening it in File Explorer and check that the required app is installed: {target}"})
 
     @Slot(bool)
     def respondAppendConfirmation(self, answer: bool) -> None:

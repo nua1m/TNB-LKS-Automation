@@ -347,6 +347,7 @@ function App() {
   const [historyRevision, setHistoryRevision] = useState(0);
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncError, setSyncError] = useState("");
+  const [runFailure, setRunFailure] = useState<string | null>(null);
   const [activationOpen, setActivationOpen] = useState(false);
   const [activationCode, setActivationCode] = useState("");
   const [laptopLabel, setLaptopLabel] = useState("Office laptop");
@@ -545,6 +546,8 @@ function App() {
     }
     // Finish pending log lines before a completion, failure, or next-run reset.
     if (["runStarted", "runCompleted", "runFailed"].includes(payload.type)) logBatch.current?.flush();
+    if (payload.type === "runFailed") setRunFailure(payload.message);
+    if (payload.type === "runStarted") setRunFailure(null);
     if (payload.type === "snapshotLoaded") {
       if (payload.requestId !== String(snapshotRequest.current)) return;
       setSyncStatus(current => JSON.stringify(current) === JSON.stringify(payload.status) ? current : payload.status);
@@ -695,7 +698,6 @@ function App() {
         statusText: "Failed",
         logLines: [...trimPlaceholder(current.logLines, "No run started yet."), `Run failed: ${payload.message}`],
       }));
-      addToast("error", payload.message);
       return;
     }
 
@@ -709,7 +711,6 @@ function App() {
           `Generation failed: ${payload.message}`,
         ],
       }));
-      addToast("error", payload.message);
       return;
     }
 
@@ -720,14 +721,12 @@ function App() {
         running: false,
         logLines: [...current.logLines, `Merge failed: ${payload.message}`],
       }));
-      addToast("error", payload.message);
       return;
     }
 
     if (payload.type === "runFailed" && payload.module === "pdf") {
       setPdfLogOpen(true);
       setPdf((current) => ({ ...current, running: false, logLines: [...current.logLines, `Conversion failed: ${payload.message}`] }));
-      addToast("error", payload.message);
       return;
     }
   }
@@ -1134,7 +1133,7 @@ function App() {
                     </CardHeader>
                     <CardContent className="min-h-0 flex flex-1 flex-col gap-3 overflow-auto lg:overflow-hidden">
                       {lks.outputPath ? <>
-                        <div className="rounded-md border border-border bg-muted/30 p-3">
+                        <div className="rounded-md bg-muted/30 p-3">
                           <p className="text-base font-semibold">LKS ready</p>
                           <p className="mt-1 truncate text-xs text-muted-foreground" title={lks.outputPath}>{basename(lks.outputPath)}</p>
                           <div className="mt-3 flex flex-wrap gap-2">
@@ -1152,7 +1151,7 @@ function App() {
                         <p className="mb-2 text-sm font-medium">At a glance</p>
                         <MetricGrid items={lksSummaryMetrics.filter(item =>
                           ["Processed SOs", "Duplicate SOs skipped", "Rows skipped for TRAS"].includes(item.key))} />
-                        <Button className="mt-3" variant="secondary" onClick={() => setLksNumbersOpen(true)}>
+                        <Button className="mt-3" variant="soft" onClick={() => setLksNumbersOpen(true)}>
                           View all counts{Object.keys(lks.trasByDate).length > 0 ? " and TRAS dates" : ""}
                         </Button>
                       </div> : <div className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">
@@ -1248,7 +1247,7 @@ function App() {
                           Open payslip folder
                         </Button>
                       </div>
-                      <p role="status" className="text-xs text-muted-foreground">{payslip.running ? "Creating salary files and PDFs..." : payslip.summary ? "Payslips ready. Open the folder or review the results." : "Ready when your files and dates are set."}</p>
+                      <p role="status" className="text-xs text-muted-foreground">{payslip.running ? "Creating salary files and PDFs..." : payslip.summary ? "Payslips ready. Open the folder or review the results." : "Choose your files and dates. Open payslip folder becomes available after generation."}</p>
                     </CardContent>
                   </Card>
                 </div>
@@ -1261,7 +1260,7 @@ function App() {
                     </CardHeader>
                     <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
                       {payslip.summary ? <>
-                        <div className="rounded-md border border-border bg-muted/30 p-3">
+                        <div className="rounded-md bg-muted/30 p-3">
                           <p className="text-base font-semibold">Payslips ready</p>
                           <p className="text-sm text-muted-foreground">{payslip.summary.generatedXlsxCount} Excel files and {payslip.summary.generatedPdfCount} PDFs created.</p>
                           <Button className="mt-3" onClick={() => bridge?.openPath(payslip.summary?.outputDir || "")}>Open payslip folder</Button>
@@ -1273,7 +1272,7 @@ function App() {
                       </> : <p className="rounded-md border border-dashed border-border p-5 text-sm text-muted-foreground">No payslips created yet.</p>}
 
                       {payslip.summary && (
-                        <div className="space-y-3 rounded-lg border border-border bg-muted/40 p-3.5">
+                        <div className="space-y-3 rounded-lg bg-muted/40 p-3.5">
                           <div>
                             <p className="text-sm font-semibold">Generation details</p>
                             <p className="text-sm text-muted-foreground">
@@ -1347,7 +1346,7 @@ function App() {
                           Open backups
                         </Button>
                       </div>
-                      <p role="status" className="text-xs text-muted-foreground">{merge.running ? "Combining files and preserving source backups..." : merge.paths.length ? "Combined files ready on the right." : "Ready when both files and an output folder are selected."}</p>
+                      <p role="status" className="text-xs text-muted-foreground">{merge.running ? "Combining files and preserving source backups..." : merge.paths.length ? "Combined files ready on the right." : "Choose both files and an output folder. Result and backup folders become available after a successful run."}</p>
                     </CardContent>
                   </Card>
                 </div>
@@ -1358,7 +1357,7 @@ function App() {
                     <CardDescription>{merge.paths.length ? "Your combined files and backups are ready." : "Results will appear here after combining."}</CardDescription>
                   </CardHeader>
                   <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
-                    {merge.paths.length ? <><div className="rounded-md border border-border bg-muted/30 p-3">
+                    {merge.paths.length ? <><div className="rounded-md bg-muted/30 p-3">
                       <p className="text-base font-semibold">Combined LKS ready</p>
                       <p className="text-sm text-muted-foreground">Each output holds up to 1,000 unique SOs. Repeated SOs are kept once.</p>
                       <Button className="mt-3" onClick={() => bridge?.openPath(merge.paths[0])}>Open combined LKS</Button>
@@ -1407,7 +1406,7 @@ function App() {
                         <Button onClick={startPdfRun} disabled={pdf.running || accessBlocked("pdf")}>{pdf.running ? "Creating PDFs..." : "Create PDFs"}</Button>
                         <Button variant="secondary" disabled={!pdf.result || pdf.running} onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open PDF folder</Button>
                       </div>
-                      <p role="status" className="text-xs text-muted-foreground">{pdf.running ? "Preparing the PDF files..." : pdf.result ? "PDFs ready on the right." : "Ready when your reviewed LKS is selected."}</p>
+                      <p role="status" className="text-xs text-muted-foreground">{pdf.running ? "Preparing the PDF files..." : pdf.result ? "PDFs ready on the right." : "Choose your reviewed LKS. Open PDF folder becomes available after a successful export."}</p>
                       <p className="text-xs text-muted-foreground">The original workbook is opened read-only. PDFs are saved beside it in a PDF Exports folder.</p>
                     </CardContent>
                   </Card>
@@ -1419,7 +1418,7 @@ function App() {
                     <CardDescription>{pdf.result ? "Your PDFs are ready for upload." : "Results will appear here after conversion."}</CardDescription>
                   </CardHeader>
                   <CardContent className="min-h-0 flex-1 space-y-4 overflow-auto">
-                    {pdf.result ? <><div className="rounded-md border border-border bg-muted/30 p-3">
+                    {pdf.result ? <><div className="rounded-md bg-muted/30 p-3">
                       <p className="text-base font-semibold">PDFs ready</p>
                       <p className="text-sm text-muted-foreground">Summary + KPI, Claim and {pdf.result.attachment_paths.length} attachment part(s).</p>
                       <Button className="mt-3" onClick={() => bridge?.openPath(pdf.result?.output_dir || "")}>Open PDF folder</Button>
@@ -1455,14 +1454,14 @@ function App() {
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <MonthPicker value={activityMonth} onChange={month => { setActivityMonth(month); setHistory(null); setExpandedRunId(null); }} />
                     <ActionPicker value={activityType} onChange={action => { setActivityType(action); setExpandedRunId(null); }} />
-                    {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); setExpandedRunId(null); }} />Include older unassigned runs</label>}
+                    {(Boolean(history?.legacy_runs) || legacyHistory) && <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground"><input type="checkbox" checked={legacyHistory} onChange={(event) => { setHistory(null); setLegacyHistory(event.target.checked); setExpandedRunId(null); }} />Include runs from before vendor setup</label>}
                   </div>
                   {history?.error && <p className="text-sm text-destructive">History unavailable: {history.error}</p>}
                   <div className="grid shrink-0 grid-cols-2 divide-x divide-border rounded-lg border border-border">
                     <div className="px-4 py-3"><p className="text-xs text-muted-foreground">Runs this month</p><p className="mt-1 text-xl font-semibold tabular-nums">{history?.total_runs ?? "--"}</p></div>
                     <div className="px-4 py-3"><p className="text-xs text-muted-foreground">New SOs this month</p><p className="mt-1 text-xl font-semibold tabular-nums">{history?.unique_sos ?? "--"}</p></div>
                   </div>
-                  {legacyHistory && <p className="shrink-0 text-xs text-muted-foreground">Older unassigned runs appear in the list but are not included in these totals.</p>}
+                  {legacyHistory && <p className="shrink-0 text-xs text-muted-foreground">These runs were saved before a vendor was assigned. They appear here, but do not count toward this vendor's totals.</p>}
                   <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(180px,1fr)_minmax(200px,1fr)] overflow-hidden rounded-lg border border-border lg:grid-cols-[minmax(240px,42%)_minmax(0,1fr)] lg:grid-rows-1">
                     <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r">
                       <div className="shrink-0 border-b border-border px-3 py-2 text-xs font-medium text-muted-foreground">
@@ -1475,7 +1474,7 @@ function App() {
                           <h3 className="border-b border-border bg-muted/40 px-3 py-2 text-xs font-medium text-muted-foreground">{date}</h3>
                           {runs.map(run => <button type="button" key={run.id} onClick={() => setExpandedRunId(run.id)}
                             aria-label={`View summary for ${run.source_label}`} aria-current={selectedRun?.id === run.id ? "true" : undefined}
-                            className={cn("flex w-full min-w-0 items-start gap-3 border-b border-l-2 border-b-border border-l-transparent px-3 py-3 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", selectedRun?.id === run.id && "border-l-foreground bg-muted/50") }>
+                            className={cn("flex w-full min-w-0 items-start gap-3 border-b border-l-2 border-b-border border-l-transparent px-3 py-3 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring", selectedRun?.id === run.id && "border-l-blue-300 bg-blue-50") }>
                             <span className="min-w-0 flex-1">
                               <span className="block truncate text-sm font-medium" title={run.source_label}>{run.source_label}</span>
                               <span className="mt-1 block text-xs text-muted-foreground">{run.operation.toUpperCase()} | {new Date(run.created_at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })}{run.processed_sos > 0 ? ` | ${run.processed_sos} SOs` : ""}</span>
@@ -1492,6 +1491,7 @@ function App() {
                           <h3 className="mt-1 truncate text-base font-semibold" title={selectedRun.source_label}>{selectedRun.source_label}</h3>
                           <p className="mt-1 text-xs text-muted-foreground">{new Date(selectedRun.created_at).toLocaleString("en-MY", { dateStyle: "medium", timeStyle: "short" })}</p>
                           <Button className="mt-3" size="sm" disabled={!selectedRun.output_path} onClick={() => bridge?.openPath(selectedRun.output_path)}>Open result</Button>
+                          {!selectedRun.output_path && <p className="mt-2 text-xs text-muted-foreground">No output file was recorded for this run.</p>}
                         </div>
                         <ScrollArea className="min-h-0 flex-1">
                           <div className="p-5">
@@ -1499,7 +1499,7 @@ function App() {
                             {selectedRunAtGlance.length > 0 ? <>
                               {!selectedRun.summary && <p className="mb-3 text-xs text-muted-foreground">A full summary was not saved for this older run. These local counts are still available:</p>}
                               <MetricGrid items={selectedRunAtGlance} />
-                              <Button className="mt-3" variant="secondary" onClick={() => setHistoryNumbersOpen(true)}>
+                              <Button className="mt-3" variant="soft" onClick={() => setHistoryNumbersOpen(true)}>
                                 View all counts{selectedRun.tras_by_date && Object.keys(selectedRun.tras_by_date).length > 0 ? " and TRAS dates" : ""}
                               </Button>
                             </> : <p className="text-xs text-muted-foreground">This older run has no saved summary. Open its result to see the files.</p>}
@@ -1521,7 +1521,7 @@ function App() {
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium">{syncStatus?.busy ? "Connection task running..." : syncStatus?.connection.activated ? "Usage connection" : "Connect this laptop"}</p>
                         <p className="mt-1 text-xs text-muted-foreground" role="status">{syncStatus?.connection.message || "Checking connection settings..."}</p>
-                        {syncError && <p className="mt-1 text-xs text-destructive" role="alert">{syncError}</p>}
+                        {syncError && <SyncErrorNotice message={syncError} />}
                       </div>
                       <div className="flex flex-wrap gap-2">
                         <Button variant="secondary" disabled={!bridge || syncStatus?.busy} onClick={() => { setSyncError(""); setActivationOpen(true); }}>{syncStatus?.connection.activated ? "Reactivate" : "Activate laptop"}</Button>
@@ -1532,8 +1532,8 @@ function App() {
                       <div className="min-w-0 flex-1 text-xs text-muted-foreground">
                         <p>{syncStatus?.background.message || "Background task not enabled."}</p>
                         {syncStatus?.connection.last_success_at && <p className="mt-1">Last successful sync: {new Date(syncStatus.connection.last_success_at).toLocaleString()}</p>}
-                        {syncStatus?.connection.next_attempt_at && <p className="mt-1">Retry no earlier than: {new Date(syncStatus.connection.next_attempt_at).toLocaleString()}</p>}
-                        {syncStatus?.connection.vendor_status === "suspended" && <p className="mt-1">Server account is suspended. Backlog sync remains allowed, but offline access will not renew.</p>}
+                        {syncStatus?.connection.next_attempt_at && <p className="mt-1">Next connection attempt: {new Date(syncStatus.connection.next_attempt_at).toLocaleString()}</p>}
+                        {syncStatus?.connection.vendor_status === "suspended" && <p className="mt-1">Your account is paused. Saved activity can still sync, but access cannot be extended. Contact support.</p>}
                       </div>
                       <Button variant="secondary" disabled={syncStatus?.busy || (!syncStatus?.background.enabled && !syncStatus?.connection.activated)}
                         onClick={() => bridge?.setBackgroundSync(!syncStatus?.background.enabled)}>
@@ -1545,7 +1545,7 @@ function App() {
                     <div className="rounded-md border border-border p-4"><p className="text-sm font-medium">Pending activity</p><p className="mt-1 text-2xl font-semibold">{history?.pending_events ?? "--"}</p><p className="text-xs text-muted-foreground">Runs waiting to sync{history?.review_events ? `; ${history.review_events} need support review` : ""}.</p></div>
                     <div className="rounded-md border border-border p-4"><p className="text-sm font-medium">Offline access</p><p className="mt-1 text-sm text-muted-foreground">{access?.message || "Checking access..."}</p></div>
                   </div>
-                  <p className="text-xs text-muted-foreground">Workbooks and images stay on this laptop. Synced activity is observation-only, not an invoice.</p>
+                  <p className="text-xs text-muted-foreground">Workbooks and images stay on this laptop. Synced activity is for tracking only; you are not charged from these counts.</p>
                   <Button variant="secondary" className="self-start" onClick={() => setInfoOpen(true)}>App information and support</Button>
                 </CardContent>
               </Card>
@@ -1583,7 +1583,7 @@ function App() {
             <Field label="Laptop label"><Input value={laptopLabel} onChange={(event) => setLaptopLabel(event.target.value)} maxLength={100} /></Field>
             <Field label="One-time activation code"><Input type="password" autoComplete="off" value={activationCode} onChange={(event) => setActivationCode(event.target.value)} maxLength={100} /></Field>
             <p className="text-xs text-muted-foreground">Activation sends queued job metadata and protected SO fingerprints to lks-api.nuaim.my. No files, images, filenames or raw SO numbers are uploaded. Existing profile and history are preserved. Licensed builds require a successful sync at least every seven days. No billing is enabled.</p>
-            {syncError && <p role="alert" className="text-sm text-destructive">{syncError}</p>}
+            {syncError && <SyncErrorNotice message={syncError} />}
           </div>
           <DialogFooter className="gap-2">
             <Button variant="secondary" onClick={() => setActivationOpen(false)}>Close</Button>
@@ -1634,6 +1634,18 @@ function App() {
           </div>}
           {selectedRun?.operation === "lks" && !selectedRun.tras_by_date && <p className="text-xs text-muted-foreground">TRAS dates were not saved for this older run.</p>}
           <DialogFooter><Button onClick={() => setHistoryNumbersOpen(false)}>Done</Button></DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={runFailure !== null} onOpenChange={open => { if (!open) setRunFailure(null); }}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>We couldn't finish this run</DialogTitle>
+            <DialogDescription>Check the selected files and output folder before trying again. If the problem continues, contact support with the details below.</DialogDescription></DialogHeader>
+          <p className="break-words text-sm text-destructive">{runFailure}</p>
+          <DialogFooter className="gap-2">
+            <Button variant="soft" onClick={() => { setRunFailure(null); setInfoOpen(true); }}>Contact support</Button>
+            <Button onClick={() => setRunFailure(null)}>Review inputs</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 
@@ -1732,7 +1744,7 @@ function MetricGrid({
   return (
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
       {items.map((item) => (
-        <div key={item.key} className="min-w-0 rounded-lg border border-border bg-background px-3 py-2.5">
+        <div key={item.key} className="min-w-0 rounded-lg bg-muted/60 px-3 py-2.5">
           <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
             {item.label}
           </p>
@@ -1853,3 +1865,11 @@ function formatDateInput(value: Date) {
 }
 
 export default App;
+
+function SyncErrorNotice({ message }: { message: string }) {
+  return <div role="alert" className="mt-2 space-y-1 text-xs">
+    <p className="font-medium text-destructive">We couldn't complete the connection.</p>
+    <p className="text-muted-foreground">Check your internet connection. Try Sync now when the retry time has passed. If your account is paused or access is denied, contact support instead.</p>
+    <details><summary className="cursor-pointer text-muted-foreground">Technical details for support</summary><p className="mt-1 break-words">{message}</p></details>
+  </div>;
+}

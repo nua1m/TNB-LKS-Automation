@@ -42,7 +42,7 @@ export function MonthPicker({ value, onChange }: { value: string; onChange: (mon
   return <div ref={root} className="relative">
     <button ref={trigger} type="button" aria-label="Activity month" aria-haspopup="true" aria-expanded={open}
       onClick={() => { setYear(selectedYear); setOpen(!open); }}
-      className={cn("flex h-9 w-[190px] items-center gap-2 rounded-md border border-input bg-card px-3 text-sm text-foreground hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2", open && "border-foreground")}>
+      className={cn("flex h-9 w-[190px] items-center gap-2 rounded-md border border-primary/10 bg-secondary px-3 text-sm font-medium text-secondary-foreground hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2", open && "border-primary/40")}>
       <svg aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
         <rect x="2.5" y="4" width="15" height="13" rx="2" /><path d="M6 2.5v3M14 2.5v3M2.5 8h15" strokeLinecap="round" />
       </svg>

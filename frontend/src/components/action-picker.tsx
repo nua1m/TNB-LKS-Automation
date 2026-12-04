@@ -38,7 +38,7 @@ export function ActionPicker({ value, onChange }: { value: string; onChange: (ac
   return <div ref={root} className="relative">
     <button ref={trigger} type="button" aria-label="Activity type" aria-haspopup="true" aria-expanded={open}
       onClick={() => setOpen(!open)}
-      className={cn("flex h-9 w-[160px] items-center gap-2 rounded-md border border-input bg-card px-3 text-sm text-foreground hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2", open && "border-foreground")}>
+      className={cn("flex h-9 w-[160px] items-center gap-2 rounded-md border border-primary/10 bg-secondary px-3 text-sm font-medium text-secondary-foreground hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2", open && "border-primary/40")}>
       <svg aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
         <path d="M3 4h14l-5.5 6v5l-3 1v-6L3 4Z" strokeLinejoin="round" />
       </svg>

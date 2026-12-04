@@ -31,7 +31,7 @@ export function PaymentDatePicker({ value, onChange, disabled }: {
   return <>
     <button type="button" aria-label="Payment date" aria-haspopup="dialog" disabled={disabled}
       onClick={() => { setCursor(localDate(value || today)); setOpen(true); }}
-      className="flex h-9 w-full items-center justify-between gap-2 rounded-md border border-input bg-card px-3 text-left text-sm text-foreground hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50">
+      className="flex h-9 w-full items-center justify-between gap-2 rounded-md border border-primary/10 bg-secondary px-3 text-left text-sm font-medium text-secondary-foreground hover:bg-blue-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50">
       <span>{selected ? selected.toLocaleDateString("en-MY", { day: "numeric", month: "short", year: "numeric" }) : "Choose date"}</span>
       <svg aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5">
         <rect x="2.5" y="4" width="15" height="13" rx="2" /><path d="M6 2.5v3M14 2.5v3M2.5 8h15" strokeLinecap="round" />
