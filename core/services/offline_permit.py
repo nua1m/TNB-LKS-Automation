@@ -82,6 +82,14 @@ class OfflinePermit:
                 "envelope": envelope, "last_seen_at": max(current, claims["issued_at"])
             }).encode("utf-8")))
 
+    def block(self, profile):
+        """Replace cached permission after an authenticated server denial."""
+        with storage.sync_lock(self.paths, name="offline_permit"):
+            storage.atomic_write(self.path, storage.protect(json.dumps({
+                "blocked": True, "vendor_id": profile["vendor_id"],
+                "device_id": profile["device_id"],
+            }).encode("utf-8")))
+
     def status(self, profile):
         result = {"enforced": self.enforce, "allowed": not self.enforce, "state": "sync_required",
                   "days_remaining": 0, "expires_at": None,
@@ -92,6 +100,10 @@ class OfflinePermit:
         try:
             with storage.sync_lock(self.paths, name="offline_permit"):
                 bundle = json.loads(storage.unprotect(self.path.read_bytes()))
+                if (bundle.get("blocked") is True and bundle.get("vendor_id") == profile["vendor_id"]
+                        and bundle.get("device_id") == profile["device_id"]):
+                    return {**result, "allowed": False, "state": "suspended",
+                            "message": "Access is disabled by your administrator. Contact support, then sync after access is restored."}
                 current = int(self.clock())
                 claims = verify(bundle["envelope"], profile, self.keys, now=current)
                 high_water = bundle["last_seen_at"]

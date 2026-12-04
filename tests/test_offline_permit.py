@@ -15,6 +15,7 @@ from core.services.offline_permit import DOMAIN, LIFETIME, OfflinePermit, verify
 from core.services.sync_storage import SyncError, SyncPaths
 from core.services.usage_outbox import flag_for_review, renewal_checkpoint
 from core.services.usage_sync import UsageSync
+from core.services.sync_transport import TransportError
 from core.services.vendor_profile import create_profile, require_feature, record_vendor_run
 
 
@@ -155,7 +156,29 @@ class OfflinePermitTests(unittest.TestCase):
         transport.reset_mock()
         client._renew_permit(transport, {"device_token": "synthetic"}, self.profile, {"status": "suspended"})
         transport.request.assert_not_called()
-        self.assertEqual(before, self.permit.path.read_bytes())
+        self.assertNotEqual(before, self.permit.path.read_bytes())
+        restarted = OfflinePermit(self.paths, keys=self.keys, enforce=True, clock=self.clock)
+        self.assertEqual(restarted.status(self.profile)["state"], "suspended")
+        for feature in self.profile["features"]:
+            with self.assertRaises(ValueError):
+                restarted.require(feature, self.profile)
+        with self.assertRaises(SyncError):
+            restarted.accept(self.sign(vendor_id="other"), self.profile, self.nonce)
+        self.assertFalse(restarted.status(self.profile)["allowed"])
+        client._renew_permit(transport, {"device_token": "synthetic"}, self.profile, {"status": "active"})
+        self.assertTrue(restarted.status(self.profile)["allowed"])
+
+    def test_confirmed_denial_blocks_but_network_failure_keeps_offline_access(self):
+        self.accept()
+        client = UsageSync(self.paths, permit_service=self.permit)
+        transport = Mock()
+        transport.request.side_effect = TransportError("Unavailable", status=503)
+        with self.assertRaises(TransportError):
+            client._renew_permit(transport, {"device_token": "synthetic"}, self.profile, {"status": "active"})
+        self.assertTrue(self.permit.status(self.profile)["allowed"])
+        transport.request.side_effect = TransportError("Access denied", status=403)
+        client._renew_permit(transport, {"device_token": "synthetic"}, self.profile, {"status": "active"})
+        self.assertFalse(self.permit.status(self.profile)["allowed"])
 
     def test_job_completed_during_renewal_keeps_permit_unmodified(self):
         client = UsageSync(self.paths, permit_service=self.permit)

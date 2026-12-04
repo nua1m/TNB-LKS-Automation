@@ -21,7 +21,8 @@ async function main() {
   let browser;
   try {
     browser = await chromium.launch({ headless: true, channel: process.env.AUTOLKS_BROWSER_CHANNEL || undefined });
-    const page = await browser.newPage();
+    const page = await browser.newPage({ timezoneId: "Asia/Kuala_Lumpur" });
+    await page.clock.setFixedTime(new Date("2026-12-01T10:00:00+08:00"));
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", route => route.request().url().startsWith("http://127.0.0.1:") ? route.continue() : route.abort());
@@ -101,7 +102,8 @@ async function main() {
       window.qt = { webChannelTransport: {} };
       window.QWebChannel = function (_, callback) { callback({ objects: { bridge } }); };
     });
-    const artifacts = fs.mkdtempSync(path.join(os.tmpdir(), "autolks-sync-ui-"));
+    const artifacts = process.env.AUTOLKS_SMOKE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), "autolks-sync-ui-"));
+    fs.mkdirSync(artifacts, { recursive: true });
     await page.setViewportSize({ width: 1180, height: 720 });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => window.__uiReady === true);

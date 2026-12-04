@@ -228,12 +228,13 @@ class UsageSync:
         return self.public_status()
 
     def _renew_permit(self, transport, credential, profile, access):
+        if access["status"] != "active":
+            self.permit.block(profile)
+            return " Access is disabled. Contact support."
         if not self.permit.keys:
             if self.permit.enforce:
                 raise SyncError("This build is missing the trusted permit key. Contact support.")
             return " Offline permit enforcement is not enabled in this build."
-        if access["status"] != "active":
-            return " Vendor is suspended. Existing offline access will expire; it was not renewed."
         scope = dict(vendor_id=profile["vendor_id"], device_id=profile["device_id"], db_path=self.paths.database)
         checkpoint = renewal_checkpoint(**scope)
         if checkpoint["pending"]:
@@ -244,7 +245,8 @@ class UsageSync:
                                          payload={"nonce": nonce, "last_receipt_id": checkpoint["last_receipt_id"]})
         except TransportError as exc:
             if exc.status == 403:
-                return " Server declined access renewal. Contact support; any existing permit keeps its original expiry."
+                self.permit.block(profile)
+                return " Server declined access renewal. New processing is disabled; contact support."
             raise
         # A job may finish while this request is in flight. Do not renew past an unsent job.
         if renewal_checkpoint(**scope)["pending"]:
@@ -276,6 +278,8 @@ class UsageSync:
                     or not valid_features(access.get("features")) or access.get("billing_enabled") is not False
                     or access.get("offline_license_implemented") is not False):
                 raise TransportError("Server access response did not match this device. Nothing was acknowledged.")
+            if access["status"] == "suspended":
+                self.permit.block(profile)
             self.save_state(profile, vendor_status=access["status"])
             for event in pending_events(profile["vendor_id"], profile["device_id"], limit=limit, db_path=self.paths.database):
                 if time.monotonic() - started >= budget_seconds:

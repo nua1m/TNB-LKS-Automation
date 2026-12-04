@@ -76,7 +76,18 @@ git push origin v0.1.0
 ```
 
 4. GitHub Actions runs `.github/workflows/release.yml`
-5. The workflow builds the ZIP and publishes the GitHub Release asset
+5. The shared validation workflow installs dependencies, runs frontend unit tests,
+   rebuilds the UI, runs Python tests and the Playwright smoke test, and checks
+   that the tag matches VERSION. Only then does it build the release ZIP.
+6. Publishing depends on validation succeeding and downloads that exact validated
+   ZIP. A failed check prevents publishing; no separate untested rebuild occurs.
+
+Validation also runs on main pushes and pull requests. UI screenshots are retained
+as workflow artifacts for seven days. The smoke test uses synthetic data and a
+fixed Malaysia date, not real workbooks or the production backend. Real Excel/COM,
+installation, update and offline-sync acceptance tests still need a Windows laptop.
+Configure the validation check as required in GitHub branch protection separately
+if merges must also be blocked. The release dependency already blocks publishing.
 
 ## Notes
 

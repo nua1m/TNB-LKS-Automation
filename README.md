@@ -140,8 +140,8 @@ Choose **Disable background sync** before uninstalling or removing the folder.
   Manual sync also respects the delay and server `Retry-After` responses.
 - HTTP 401/403 pauses delivery until reactivation/support. HTTP 409/422 holds the
   affected job for review without deleting it or blocking unrelated jobs.
-- Server suspension still permits backlog sync, but prevents permit renewal.
-  Licensed builds stop new processing when the existing permit expires. Enforcement
+- Server suspension still permits backlog sync, but immediately disables new
+  processing once a validated sync response reports suspension. Enforcement
   is enabled in current releases. Receiving laptops need activation and a valid
   offline permit before processing can start.
 - No direct network requests occur before activation. Sync never uses GitHub as
@@ -232,8 +232,12 @@ In an enforced build:
 - Effective modules are the intersection of local setup and the signed server
   flags. A server flag cannot enable a locally disabled module without installer
   configuration. Revoked flags apply at the next successful renewal.
-- Suspension/non-payment stops renewal; an existing permit may remain usable for
-  up to seven days. There is no payment gateway or automatic invoice detection;
+- A confirmed suspension or permit-renewal denial replaces cached permission with
+  a protected block that survives restart and going offline. Only a fresh valid
+  signed permit restores access. Offline laptops cannot learn about suspension
+  until they successfully contact the server, so their existing permit can remain
+  usable until expiry. Network failures alone do not revoke access.
+  There is no payment gateway or automatic invoice detection;
   the administrator must suspend/re-enable the vendor explicitly for now.
 - A protected last-seen timestamp detects obvious clock rollback. Correct Windows
   time and successfully renew to recover. This is basic rollback detection, not a
