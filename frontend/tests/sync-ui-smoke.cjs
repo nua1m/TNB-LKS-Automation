@@ -19,10 +19,18 @@ async function main() {
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   let browser;
+  let page;
+  const artifacts = process.env.AUTOLKS_SMOKE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), "autolks-sync-ui-"));
+  fs.mkdirSync(artifacts, { recursive: true });
   try {
     browser = await chromium.launch({ headless: true, channel: process.env.AUTOLKS_BROWSER_CHANNEL || undefined });
-    const page = await browser.newPage({ timezoneId: "Asia/Kuala_Lumpur" });
+    page = await browser.newPage({ timezoneId: "Asia/Kuala_Lumpur" });
     await page.clock.setFixedTime(new Date("2026-12-01T10:00:00+08:00"));
+    async function closeDialog(label = "Done") {
+      const modal = page.getByRole("dialog");
+      await modal.getByRole("button", { name: label, exact: true }).click();
+      await modal.waitFor({ state: "hidden" });
+    }
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", route => route.request().url().startsWith("http://127.0.0.1:") ? route.continue() : route.abort());
@@ -102,8 +110,7 @@ async function main() {
       window.qt = { webChannelTransport: {} };
       window.QWebChannel = function (_, callback) { callback({ objects: { bridge } }); };
     });
-    const artifacts = process.env.AUTOLKS_SMOKE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), "autolks-sync-ui-"));
-    fs.mkdirSync(artifacts, { recursive: true });
+
     await page.setViewportSize({ width: 1180, height: 720 });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.waitForFunction(() => window.__uiReady === true);
@@ -224,7 +231,7 @@ async function main() {
     });
     assert.ok(toastAboveDialog, "Update notification sits above the dialog overlay");
     await page.screenshot({ path: path.join(artifacts, "information.png") });
-    await page.keyboard.press("Escape");
+    await closeDialog();
     await page.getByText("Already up to date.", { exact: true }).waitFor({ state: "hidden" });
     await page.evaluate(() => {
       window.__emitDesktop({ type: "runStarted", module: "lks" });
@@ -252,11 +259,11 @@ async function main() {
     await page.getByRole("dialog").getByText("LKS run counts").waitFor();
     await page.getByRole("dialog").getByText("Duplicate SOs").waitFor();
     await page.getByRole("dialog").getByText("31 Dec 2026").waitFor();
-    await page.keyboard.press("Escape");
+    await closeDialog();
     await page.screenshot({ path: path.join(artifacts, "lks-ready.png") });
     await page.getByRole("button", { name: "Information", exact: true }).click();
     await page.getByRole("dialog").waitFor();
-    await page.keyboard.press("Escape");
+    await closeDialog();
     await page.getByText("LKS workbook generated.", { exact: true }).first().waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "Account", exact: true }).click();
     await page.getByText("Connection & access").waitFor();
@@ -274,7 +281,7 @@ async function main() {
     assert.equal(await page.getByText("Notice", { exact: true }).count(), 2, "A separate action produces one additional toast");
     await page.getByRole("button", { name: "Reactivate", exact: true }).click();
     assert.equal(await dialog.locator('input[type="password"]').inputValue(), "");
-    await page.keyboard.press("Escape");
+    await closeDialog("Close");
     for (const [width, height] of [[1180, 720], [1440, 900]]) {
       await page.setViewportSize({ width, height });
       const button = await page.getByRole("button", { name: "Disable background sync" }).boundingBox();
@@ -313,12 +320,12 @@ async function main() {
     await page.getByRole("button", { name: "View all counts and TRAS dates" }).click();
     await page.getByRole("dialog").getByText("TRAS by date").waitFor();
     await page.getByRole("dialog").getByText("01 Dec 2026").waitFor();
-    await page.keyboard.press("Escape");
+    await closeDialog();
     await page.getByRole("button", { name: "View summary for Synthetic input 1.xls" }).click();
     await page.getByText("A full summary was not saved for this older run.", { exact: false }).waitFor();
     await page.getByRole("button", { name: "View all counts", exact: true }).click();
     await page.getByRole("dialog").getByText("TRAS dates were not saved for this older run.").waitFor();
-    await page.keyboard.press("Escape");
+    await closeDialog();
     await page.setViewportSize({ width: 1180, height: 720 });
     await page.getByRole("button", { name: "Activity type" }).click();
     const actionPicker = page.getByRole("group", { name: "Choose action" });
@@ -364,6 +371,12 @@ async function main() {
     await page.getByRole("dialog").getByText("App Information", { exact: true }).waitFor();
     assert.deepEqual(errors, []);
     console.log(`Sync UI smoke passed. Screenshots: ${artifacts}`);
+  } catch (error) {
+    if (page) {
+      await page.screenshot({ path: path.join(artifacts, "failure.png") }).catch(() => {});
+      console.error("Visible dialogs:", await page.getByRole("dialog").allTextContents().catch(() => []));
+    }
+    throw error;
   } finally {
     if (browser) await browser.close();
     server.close();
